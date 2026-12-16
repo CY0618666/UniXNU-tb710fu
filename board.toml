@@ -185,7 +185,7 @@ kernel_args = [
   "tb710fu-backlight=2",
   "diag=1",
   "tum=g",
-  "tb710fu-gop-frame=1",
+  "-noprogress",
   "dpu-scanout=2",
   "wifi=5",
   "bt=4",
