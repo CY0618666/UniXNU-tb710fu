@@ -1742,70 +1742,11 @@ static int cdc_queue_display_thread(const char *reason)
 }
 
 /*
- * When the display may run. The one rule this port must never break: COM5 is
- * open and has already streamed live log bytes before any GopDisplay code
- * executes, so a fault there is visible instead of silent. Three gates, in
- * order:
- *   1. host opened the port (configured && dtr), then 500 ms and at least
- *      one byte retired to the host since the open - the drain proves the
- *      channel is not just enumerated but live;
- *   2. the same open without a live drain: after 3 s start anyway, so a TX
- *      quirk cannot keep the display down forever;
- *   3. no host: every USB event re-arms an 8 s fallback, so a static
- *      enumeration (Windows takes ~20 s on this board) is never preempted,
- *      while a truly headless boot still gets the display after 8 s.
- * Passing this gate only queues the thread; cdc_display_thread() then still
- * waits for gDisplaySafeStart (the post-AMFI/post-root settle window), so an
- * early host drain can no longer start the display before launchd's dyld
- * shared-cache pager window is past.
+ * Display thread is queued immediately once cdc_prepare() finishes (below
+ * MAXPRI_KERNEL so COM5 still enumerates in parallel). cdc_display_thread()
+ * still honours gDisplaySafeStart (tb710fu-gop-settle, default 2 s in
+ * board.toml) without blocking 8+ s waiting for a host DTR open.
  */
-static uint64_t gDisplayFallback;
-static uint64_t gDisplayProgress;
-static uint64_t gDisplayHostOpen;
-static uint64_t gDisplayDrainBaseline;
-static uint64_t gDisplayDrainDeadline;
-static uint64_t gDisplayDrainStalled;
-
-static void cdc_display_gate(void)
-{
-    if (gDisplayThreadStarted) return;
-    const struct tb710fu_dwc3 *c = &gCdc.controller;
-    const uint64_t now = mach_absolute_time();
-    const uint64_t progress = c->events + c->setup_requests +
-                              (c->connected ? 0x100000000ull : 0ull);
-    if (progress != gDisplayProgress) {
-        gDisplayProgress = progress;
-        clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &gDisplayFallback);
-    }
-    if (c->configured && c->dtr) {
-        if (gDisplayHostOpen == 0) {
-            gDisplayHostOpen = now ? now : 1u;
-            gDisplayDrainBaseline = c->transmitted;
-            clock_interval_to_deadline(500u, NSEC_PER_MSEC, &gDisplayDrainDeadline);
-            clock_interval_to_deadline(3000u, NSEC_PER_MSEC, &gDisplayDrainStalled);
-            cdc_log("TB710FU CDC: COM5 opened (dtr=1), holding GopDisplay until a live drain\n");
-            cdc_checkpoint("cdcdtro");
-            return;
-        }
-        if (c->transmitted != gDisplayDrainBaseline && now >= gDisplayDrainDeadline) {
-            cdc_log("TB710FU CDC: COM5 drained %llu live bytes, queueing GopDisplay (settle window applies)\n",
-                   (unsigned long long)(c->transmitted - gDisplayDrainBaseline));
-            cdc_queue_display_thread("dtr-drain");
-            return;
-        }
-        if (now >= gDisplayDrainStalled) {
-            cdc_log("TB710FU CDC: COM5 has not drained a byte in 3 s, queueing GopDisplay (settle window applies)\n");
-            cdc_queue_display_thread("dtr-nodrain");
-        }
-        return;
-    }
-    gDisplayHostOpen = 0;
-    if (now >= gDisplayFallback) {
-        cdc_log("TB710FU CDC: no host open in the fallback window (cfg=%u conn=%u)\n",
-               (unsigned)c->configured, (unsigned)c->connected);
-        cdc_queue_display_thread(c->configured ? "configured-nodtr" : "no-host");
-    }
-}
 
 static volatile uint32_t gCdcHostYield = 0;
 static volatile uint32_t gCdcHostPaused = 0;
@@ -1935,16 +1876,11 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                "and host DTR\n",
                (unsigned long long)gReport.dma_physical, (unsigned)gReport.dma_bytes);
         cdc_checkpoint("cdcready");
-        /* Never start the display on this thread and never before the host
-         * owns a live COM5. The poll loop below starts first and answers EP0,
-         * so COM5 enumerates on the host; cdc_display_gate() hands the display
-         * to cdc_display_thread only after the port is open (configured &&
-         * dtr) and has streamed live log bytes for 500 ms, and that thread
-         * still waits out gDisplaySafeStart before any display code runs.
-         * Anything that stops inside GopDisplay after that point is visible
-         * on an already streaming COM5 and through tb710fu_cdc_panic_loop(). */
-        clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &gDisplayFallback);
-        gDisplayProgress = gCdc.controller.events + gCdc.controller.setup_requests;
+        /* Queue the display thread immediately now that UFS + CDC SMMU routes
+         * are settled, instead of holding 8 s for a host COM5 DTR open. The
+         * display thread runs at BASEPRI_KERNEL below this worker's
+         * MAXPRI_KERNEL and still honours gDisplaySafeStart. */
+        (void)cdc_queue_display_thread("platform-ready");
         unsigned previous = 0;
         int bus_seen = 0, setup_seen = 0, yield_marked = 0;
         unsigned rounds = 0, beats = 0;
@@ -1982,8 +1918,6 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
             }
             tb710fu_dwc3_poll(&gCdc.controller);
             if (gPendingCmd) cdc_exec_pending_cmd();
-            /* Queues the display thread only when the host gate above allows it. */
-            cdc_display_gate();
             ++rounds;
             if (!gCdc.controller.configured && beats < 6u) {
                 const uint32_t dsts_now = cdc_read(gCdc.dwc, 0xc70c);
