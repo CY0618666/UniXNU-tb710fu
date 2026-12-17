@@ -41,6 +41,21 @@ On 26C5035r the player returned 240 Iris pictures for a 240-frame HEVC
 Main10 clip. Test WebKit separately. Its GPU process used WebGL 2, but
 the system sandbox denied opening AppleVideoToolboxParavirtualizationDriver
 on this physical device. WebKit fell back to software HEVC playback.
+
+Launch Iris Player without a file to open its temporary WebKit session.
+Enter an HTTPS page URL, load the video, select **原生播放**, and check
+the destination host before confirming. **返回网页** returns to the page.
+The player hands the main document's selected HTTPS video URL to AVPlayer.
+It does not forward browser cookies. Cross-origin frame contents, blob
+URLs, encrypted playback and sites requiring custom headers are outside
+this path. Safari and system sandbox rules remain unchanged.
+
+The local start page paints one small WebGL frame to initialize the GPU
+process before navigation. This moves initialization work earlier. Compare
+the first two animation timestamps on the next page separately from steady
+scrolling and total launch time. For playback tests record Iris counter
+deltas and player time separately, including any drain errors.
+
 The following sections document earlier bring-up stages.
 
 ## Hardware and source pins

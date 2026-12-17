@@ -19,6 +19,6 @@ cat > "$target/Contents/Info.plist" <<'EOF'
 </dict></array></dict></plist>
 EOF
 xcrun clang -O2 -fobjc-arc -framework Cocoa -framework AVKit -framework AVFoundation \
-    -framework UniformTypeIdentifiers IrisPlayer.m -o "$target/Contents/MacOS/IrisPlayer"
+    -framework CoreMedia -framework WebKit -framework UniformTypeIdentifiers IrisPlayer.m -o "$target/Contents/MacOS/IrisPlayer"
 codesign -s - "$target"
 codesign --verify --strict "$target"
