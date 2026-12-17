@@ -5,10 +5,14 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <time.h>
 
 struct DecodeCounts {
     atomic_uint pictures;
     atomic_uint errors;
+    atomic_uint format;
+    atomic_uint_fast64_t first_ns;
+    atomic_uint_fast64_t last_ns;
 };
 
 static void picture(void *context, void *sample, OSStatus status, VTDecodeInfoFlags flags,
@@ -20,8 +24,14 @@ static void picture(void *context, void *sample, OSStatus status, VTDecodeInfoFl
     struct DecodeCounts *counts = context;
     if (status != noErr || (flags & kVTDecodeInfo_FrameDropped) || !image)
         atomic_fetch_add_explicit(&counts->errors, 1u, memory_order_relaxed);
-    else
+    else {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        uint_fast64_t zero = 0;
+        atomic_compare_exchange_strong(&counts->first_ns, &zero, now);
+        atomic_store(&counts->last_ns, now);
+        atomic_store(&counts->format, CVPixelBufferGetPixelFormatType(image));
         atomic_fetch_add_explicit(&counts->pictures, 1u, memory_order_relaxed);
+    }
 }
 
 static AVAssetTrack *video_track(AVURLAsset *asset)
@@ -68,6 +78,11 @@ static int verify_clip(NSString *path)
 
     CMSampleBufferRef sample;
     while ((sample = [output copyNextSampleBuffer]) != NULL) {
+        // AVAssetReader can return a zero-sample timing marker before the first frame.
+        if (CMSampleBufferGetNumSamples(sample) == 0) {
+            CFRelease(sample);
+            continue;
+        }
         if (!decoder) {
             CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
             const FourCharCode codec = format ? CMFormatDescriptionGetMediaSubType(format) : 0u;
@@ -112,6 +127,11 @@ static int verify_clip(NSString *path)
     }
     const unsigned decoded = atomic_load_explicit(&counts.pictures, memory_order_relaxed);
     const unsigned errors = atomic_load_explicit(&counts.errors, memory_order_relaxed);
+    const uint64_t first = atomic_load(&counts.first_ns), last = atomic_load(&counts.last_ns);
+    const unsigned fmt = atomic_load(&counts.format);
+    if (decoded > 1 && last > first)
+        printf("output=%c%c%c%c callback_fps=%.2f\n", fmt >> 24, (fmt >> 16) & 255,
+               (fmt >> 8) & 255, fmt & 255, (decoded - 1) * 1e9 / (last - first));
     printf("hardware=%d submitted=%u input_frames=%u decoded=%u callback_errors=%u status=%d\n",
            hardware, submitted, accepted, decoded, errors, status);
     return hardware && status == noErr && reader.status == AVAssetReaderStatusCompleted &&

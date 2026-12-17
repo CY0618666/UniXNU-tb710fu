@@ -1,12 +1,47 @@
 # TB710FU Iris video decoding
 
-The firmware staging step is host-verified. The TB710FU boot path also
-checks the optional addon's MDT layout before releasing the addon. An
-opt-in boot path can request Iris regulator votes and exercise the
-VideoCC clock and reset sequence for the lowest OPP. The clock sequence
-has passed host tests. The experimental boot path can also inspect both
-Iris streams on the Apps SMMU. SMMU attachment, HFI sessions and
-VideoToolbox delivery are still open.
+## Runtime on macOS 27.3
+
+Iris33 opens `/private/var/firmware/qcom/sm8650/xiaoxin/gt/vpu33_4v.mbn`
+on Data. Use the matching kernel checkout and a locally supplied image.
+The runtime SHA-256 in `package/Tb710fuIris/Tb710fuIrisInputs.h` differs
+from the stock archive pin in `scripts/stage-tb710fu-iris-firmware.py`.
+The optional boot addon alone does not populate the runtime path.
+Keep both checks intact.
+
+Run these commands on the tablet from the repository root. Supply absolute
+paths to your firmware and test clip.
+
+```sh
+bash tools/tb710fu-iris/install-runtime-firmware.sh "$VPU_IMAGE"
+xcrun clang -fobjc-arc -fblocks -framework AVFoundation -framework Foundation \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+  scripts/tests/tb710fu_vt_decode_check.m -o /tmp/tb710fu-vt-check
+sysctl hw.tb710fu_iris33_status
+/tmp/tb710fu-vt-check "$CLIP"
+sysctl hw.tb710fu_iris33_status
+```
+
+On PL203 a missing file produced `fw_rc=-2`, a 15-second wait and
+`-12911` at session creation. Opening a new session after installation
+worked without rebooting. Look for `fw_rc=0`, rising `in/out/pic` counters,
+equal decoded and input counts, hardware enabled and zero callback errors.
+Compare deltas because prior error counts persist. Callback rate excludes
+startup and teardown. A successful session alone cannot verify pixel fidelity.
+
+For local playback, build the optional AVPlayer front end into an unused
+path. It uses normal macOS codec selection and leaves default handlers alone.
+
+```sh
+bash tools/tb710fu-iris/build-player.sh "$HOME/Applications/Iris Player.app"
+open -a "$HOME/Applications/Iris Player.app" "$CLIP"
+```
+
+On 26C5035r the player returned 240 Iris pictures for a 240-frame HEVC
+Main10 clip. Test WebKit separately. Its GPU process used WebGL 2, but
+the system sandbox denied opening AppleVideoToolboxParavirtualizationDriver
+on this physical device. WebKit fell back to software HEVC playback.
+The following sections document earlier bring-up stages.
 
 ## Hardware and source pins
 
