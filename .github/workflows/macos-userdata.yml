@@ -99,6 +99,12 @@ jobs:
           chmod 0644 "$fw/Adsp/adsp.mbn" "$fw/Adsp/adsp_dtb.mbn"
           test "$(md5 -q "$fw/Adsp/adsp.mbn")" = "a0686c2b0ed4b6a8a0250c31aa2bc46c"
           test "$(md5 -q "$fw/Adsp/adsp_dtb.mbn")" = "4b2480da1dbff4932c6d9f4eb40222e4"
+          # The STK6B9X sensor registry/config pack rides in the same addon at
+          # EFI/UniXNU/firmware/Adsp/sensors.pack; Tb710fuSensors pre-inflates it
+          # from the boot addon before launchd releases the addon.
+          cp assets/verified/sensors.pack "$fw/Adsp/sensors.pack"
+          chmod 0644 "$fw/Adsp/sensors.pack"
+          test "$(shasum -a 256 assets/verified/sensors.pack | awk '{print $1}')" = "27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52"
           python3 -c 'import struct, pathlib; pathlib.Path(".work/boot-shims-out/empty.bin").write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))'
           entries=(bootshim "$out/bootshim" EFI/UniXNU/firmware/Adsp "$fw/Adsp")
           if [[ "$INCLUDE_IRIS_FIRMWARE" == true ]]; then
