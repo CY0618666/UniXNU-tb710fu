@@ -3,6 +3,9 @@
 Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG Host**, **Iris33 hardware H.264/HEVC decode & encode**, **four-speaker AudioReach playback & dual-mic Siri capture**, **STK6B9X auto-brightness & gravity auto-rotate**, **auto-enabled front & rear camera (Virtual UVC 1.1)**, **native macOS Wi-Fi 7 & Bluetooth**, **Novatek NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
 
 > **Authoritative compact status**: see [`STATUS.md`](STATUS.md).
+>
+> **Agent guide · 构建与刷机** — [TB710FU kernel build and B-slot update skill](docs/skills/tb710fu-build-flash/SKILL.md) (中文)
+>
 > **Branch policy**: `main` is the release branch; active hardware bring-up and latest verified features live on `dev`.
 > **Sponsor this port**: [赞赏码 / reward QR](assets/sponsor/reward-qrcode.png) · [钱花在哪](docs/SPONSOR.md)
 
@@ -72,21 +75,35 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 | `package/Tb710fuUsbCdc/`, `package/Tb710fuSourceStorage/` | DWC3 USB CDC-ACM `COM5` console/shell and internal UFS + APFS root binding |
 | `scripts/`, `patches/`, `.github/workflows/` | Reproducible per-archive XNU build scripts, ABI/host unit tests, scoped XNU/Metal patches, and GitHub Actions macOS 26 cloud workflows |
 
+## Kernel builds and B-slot updates for agents
+
+Start with [the TB710FU skill](docs/skills/tb710fu-build-flash/SKILL.md) for a tablet already booting macOS 27.3 from UFS slot B with RC2 UEFI. First-time installation, repartitioning, Data resets and UEFI replacement are outside its scope.
+
+1. [Build and sign](docs/skills/tb710fu-build-flash/references/build.md) — Match the device commit to its CI run, verify the prelinked fileset, then replace only the kernel in the current device bundle. The offline check compares every other FAT file, including the Data seed.
+2. [Flash and verify](docs/skills/tb710fu-build-flash/references/flash.md) — Start with offline `Check`. With explicit flash authorization, back up the device in EDL, verify the original partition hashes, then write and read back `vendor_boot_b` and the first sector of `vbmeta_b`. Confirm the running kernel UUID and test the requested feature.
+
+To request an offline check, give the agent this prompt.
+
+> 读取 `docs/skills/tb710fu-build-flash/SKILL.md`，用已有 CI 产物和当前设备的签名包做离线检查。报告提交、内核 UUID 和校验结果，不签名、不重启、不刷写。
+
+**Validation scope.** The packaged scripts passed offline tests with a temporary signing key and saved partition backups. The earlier [PL202 build](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/50061522090) completed one on-device sleep and power-button wake cycle. Wi-Fi rejoined in about 22 seconds and all 20 gateway pings succeeded. The packaged scripts still need a live flash test.
+
 ## Cloud Build Workflows (GitHub Actions)
 
 All macOS arm64e builds run on GitHub `macos-26` runners (Xcode 26.6, Python 3.13) without committing any Apple binaries, IPSW members, credentials, or signing keys:
 
-1. **`macos-kernel.yml`** — Defaults to `stage: prelink`: builds the native arm64e XNU kernel, strictly prelinks it, and packages the fileset with `unixnu-wpa_supplicant` and the CoreAudio HAL. Use `native` for a compile/link-only check.
+1. [`macos-kernel.yml`](.github/workflows/macos-kernel.yml) defaults to `stage: prelink`. It builds and strictly prelinks arm64e XNU. The artifact carries `unixnu-wpa_supplicant` and the CoreAudio HAL separately. Updating either on the tablet requires a matching payload and trust cache. Use `native` for a compile/link-only check.
 2. **`macos-prelink.yml`** — Retries strict prelinking from an existing `stage: native` artifact.
 3. **`macos-gpu-addon.yml`** — Builds the zero-Vulkan L3 `NativeMetal` bundle (`AGXMetalA750.bundle` / `gpuaddon.bin`) and trustcache.
 4. **`macos-userdata.yml`** — Builds a clean APFS `data.dbr` seed image with optional local user auto-login provisioning.
-5. **`uefi-firmware.yml`** — Builds the 3 MiB TB710FU UEFI FD image (`firmware/overlay`).
+5. [`uefi.yml`](.github/workflows/uefi.yml) builds reviewed firmware. [`uefi-ufs.yml`](.github/workflows/uefi-ufs.yml) builds the experimental UFS variant.
 
 ### Local Host Checks (Linux / WSL / macOS)
 
 ```sh
 python3 scripts/check-tb710fu-audio-host.py
 python3 scripts/check-tb710fu-input-host.py
+python3 scripts/check-tb710fu-wifi-host.py
 python3 scripts/check-gop-display-abi.py
 python3 scripts/check-gop-display-layout.py
 ```
