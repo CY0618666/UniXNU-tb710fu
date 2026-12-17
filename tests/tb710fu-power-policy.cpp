@@ -26,4 +26,20 @@ int main() {
     for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 6));
     busy[2] = 799;
     assert(!load.update(busy));
+    FrameStartup startup = {};
+    constexpr uint64_t ms = 1000000;
+    assert(!startup.update(Balanced, true, false, ms));
+    assert(startup.update(Balanced, true, true, ms));
+    assert(startup.update(Balanced, true, false, 240 * ms));
+    assert(startup.update(Balanced, true, true, 159 * ms));
+    assert(!startup.update(Balanced, true, true, ms));
+    assert(!startup.update(Balanced, true, true, 500 * ms));
+    assert(!startup.update(Balanced, true, false, ms));
+    assert(startup.update(Balanced, true, true, ms));
+    assert(!startup.update(Balanced, false, true, ms));
+    assert(!startup.update(Balanced, true, false, ms));
+    assert(!startup.update(Saver, true, true, ms));
+    assert(!startup.update(Performance, true, true, ms));
+    assert(startup.update(Balanced, true, true, ms));
+    assert(!startup.update(Balanced, true, true, UINT64_MAX));
 }

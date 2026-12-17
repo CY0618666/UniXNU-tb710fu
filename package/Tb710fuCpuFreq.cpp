@@ -485,6 +485,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
     int mode = -1;
     TbPower::SubmitWindow submitWindow = {};
+    TbPower::FrameStartup startup = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
@@ -559,7 +560,10 @@ void governorThread(void *, wait_result_t) {
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
         const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
-        const bool highFps = (t < highFpsEnd) || touchBoost;
+        const bool interacting = (t < highFpsEnd) || touchBoost;
+        const bool warming = startup.update(mode, !screenOff, interacting, ns);
+        const auto &framePolicy = warming ? TbPower::policies[TbPower::Performance] : policy;
+        const bool highFps = interacting || warming;
         const bool framing = (t < frameEnd) || highFps;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
@@ -619,7 +623,7 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                while (want + 1 < l.count && l.khz[want] < policy.cpuFloorKHz[d]) {
+                while (want + 1 < l.count && l.khz[want] < framePolicy.cpuFloorKHz[d]) {
                     ++want;
                 }
             } else if (framing && busy[d] >= 40) {
@@ -707,7 +711,7 @@ void governorThread(void *, wait_result_t) {
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
                     if (highFps) {
-                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < policy.l3FloorKHz) {
+                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < framePolicy.l3FloorKHz) {
                             ++wantL3;
                         }
                     } else if (framing) {
@@ -780,7 +784,7 @@ void governorThread(void *, wait_result_t) {
                     wantDdr = 2u;
                 }
                 if (highFps) {
-                    const unsigned floorDdr = mode == TbPower::Performance ? 6u :
+                    const unsigned floorDdr = (warming || mode == TbPower::Performance) ? 6u :
                                               (maxPBusy >= 120u ? kTopCeilDdr : 4u);
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
