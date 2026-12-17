@@ -162,6 +162,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool gParked;  // gLock serializes the UI and standby radio requests.
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
@@ -628,7 +629,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (rq.req_len < 3 * sizeof(in[0])) return EINVAL;
       if (int error = copy_in(rq, in, sizeof in)) return error;
       gUserJoin = true;
-      gPower = in[2] != 0;
+      __atomic_store_n(&gPower, in[2] != 0, __ATOMIC_RELEASE);
       gPowerReads = 0;
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
       if (!gPower) {
@@ -638,7 +639,9 @@ int apple80211(bool set, apple80211req &rq) {
         else { gLinkSuppressed = true; gAssocResult = kAssocFailed; }
       }
       else { gLinkSuppressed = false; }
-      nw_wifi_power(gPower);
+      lck_mtx_lock(gLock);
+      if (!gParked) nw_wifi_power(__atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
+      lck_mtx_unlock(gLock);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
       if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
@@ -1157,4 +1160,37 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+
+
+// Called only by the wireless worker. Keep the user's switch separate from
+// the temporary radio shutdown and notify the supplicant via POWER_REQUEST.
+extern "C" void sheng_wifi_system_power(bool awake) {
+  if (!gLock) return; // Interface not yet registered.
+  nw_wifi_status before{};
+  if (!awake) nw_wifi_status_get(&before);
+  lck_mtx_lock(gLock);
+  gParked = !awake;
+  nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
+  lck_mtx_unlock(gLock);
+  if (!awake) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    if (pending || before.state >= NW_STA_AUTH) {
+      gAssocResult = kAssocFailed;
+      post_link_down(false, 0);
+      if (pending) post_association_result();
+    }
+  }
+  nw_wifi_step();
+  if (awake && gIf && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) {
+    nw_wifi_status st{};
+    nw_wifi_status_get(&st);
+    if (st.state == NW_STA_OFF) {
+      log(4, "wifi-net: radio failed to resume");
+      return;
+    }
+    gDriverAvailableScans = 0;
+    post_driver_available(true);
+  }
 }
