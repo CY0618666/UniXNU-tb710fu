@@ -243,6 +243,12 @@ static int sheng_set_key(void *priv, struct wpa_driver_set_key_params *parameter
       (parameters->key_flag & (KEY_FLAG_PMK | KEY_FLAG_MODIFY | KEY_FLAG_NEXT))) return -1;
   switch (parameters->alg) {
   case WPA_ALG_NONE: flags |= NW_CONTROL_KEY_DELETE; break;
+  case WPA_ALG_TKIP:
+    if (!(parameters->key_flag & KEY_FLAG_GROUP) || parameters->key_len != 32 ||
+        (parameters->key_flag & KEY_FLAG_PAIRWISE) ||
+        (parameters->addr && !is_broadcast_ether_addr(parameters->addr))) return -1;
+    cipher = RSN_CIPHER_SUITE_TKIP;
+    break;
   case WPA_ALG_CCMP: cipher = RSN_CIPHER_SUITE_CCMP; break;
   case WPA_ALG_GCMP: cipher = RSN_CIPHER_SUITE_GCMP; break;
   case WPA_ALG_GCMP_256: cipher = RSN_CIPHER_SUITE_GCMP_256; break;
@@ -498,6 +504,7 @@ static void *sheng_init(void *context, const char *ifname)
   if (!ciphers || cipher_length % 4) goto fail;
   for (size_t i = 0; i < cipher_length; i += 4) {
     switch (WPA_GET_LE32(ciphers + i)) {
+    case RSN_CIPHER_SUITE_TKIP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_TKIP; break;
     case RSN_CIPHER_SUITE_CCMP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_CCMP; break;
     case RSN_CIPHER_SUITE_GCMP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_GCMP; break;
     case RSN_CIPHER_SUITE_GCMP_256: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_GCMP_256; break;

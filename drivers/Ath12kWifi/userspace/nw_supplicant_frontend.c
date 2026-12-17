@@ -304,6 +304,9 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
     }
     os_snprintf(text, sizeof(text), "SET_NETWORK %d proto RSN", id);
     if (command(supplicant, text, 0)) goto fail;
+    /* Keep unicast on AES even when the AP needs a legacy group key. */
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP", id);
+    if (command(supplicant, text, 0)) goto fail;
     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
     if (command(supplicant, text, 0)) goto fail;
   }
