@@ -1331,7 +1331,11 @@ int decoderCommand(Session *s, uint32_t command) {
 void answerFinish(Session *s) {
     if (!s->finishWanted) return;
     // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Finish may arrive before the first source-change event. Both V4L2
+    // queues must be streaming for STOP. The worker retries after capture
+    // setup, and the existing deadline still bounds a missing event.
+    if (s->pendingFrames && !s->draining && s->outputStreaming && s->captureStreaming &&
+        s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
