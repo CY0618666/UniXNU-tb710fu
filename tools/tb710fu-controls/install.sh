@@ -8,7 +8,7 @@ APP="/Applications/TB710FUControls.app"
 APPEX="$APP/Contents/PlugIns/TB710FUControlsWidget.appex"
 
 echo "[1/6] Compiling tb710fu-autorotate daemon..."
-clang -O2 -fobjc-arc -framework Foundation -framework CoreGraphics \
+clang -O2 -fobjc-arc -framework Foundation -framework CoreGraphics -framework IOKit \
   "$SRC_DIR/autorotate.m" -o /tmp/tb710fu-autorotate
 echo 1234 | sudo -S mkdir -p /usr/local/bin
 echo 1234 | sudo -S cp /tmp/tb710fu-autorotate /usr/local/bin/tb710fu-autorotate
@@ -80,7 +80,7 @@ cat << 'EOF' > /tmp/TB710FUControls.app/Contents/Info.plist
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
-  <key>CFBundleVersion</key><string>5</string>
+  <key>CFBundleVersion</key><string>6</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -102,7 +102,7 @@ cat << 'EOF' > /tmp/TB710FUControls.app/Contents/PlugIns/TB710FUControlsWidget.a
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
-  <key>CFBundleVersion</key><string>5</string>
+  <key>CFBundleVersion</key><string>6</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSExtension</key>
   <dict>
@@ -144,6 +144,9 @@ if [ ! -f /Users/Shared/tb710fu_controls/torch ]; then
 fi
 if [ ! -f /Users/Shared/tb710fu_controls/dtw ]; then
   echo 1 > /Users/Shared/tb710fu_controls/dtw
+fi
+if [ ! -f /Users/Shared/tb710fu_controls/nosleep ]; then
+  echo 0 > /Users/Shared/tb710fu_controls/nosleep
 fi
 chmod 666 /Users/Shared/tb710fu_controls/* 2>/dev/null || true
 
