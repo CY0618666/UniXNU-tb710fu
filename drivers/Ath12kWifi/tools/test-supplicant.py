@@ -32,7 +32,7 @@ subprocess.run([compiler, *flags, "-Dnw_control_client_open=nw_unused_native_ope
     str(root / "userspace/nw_control_client.c"), "-o", str(out / "client.o")], check=True)
 subprocess.run([compiler, *flags, str(root / "tests/supplicant_test.c"),
     str(root / "out/wpa-src/src/crypto/aes-wrap.c"), str(out / "client.o"),
-    *objects, "-o", str(out / "supplicant-test")], check=True)
+    *objects, *[a for a in commands[0] if a.startswith(("-L", "-l"))], "-o", str(out / "supplicant-test")], check=True)
 config = out / "test.conf"
 config.write_text("ap_scan=1\n")
 output = ""
