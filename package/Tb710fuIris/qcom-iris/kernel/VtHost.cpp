@@ -50,6 +50,7 @@
 #include "VtWire.h"
 #include "IrisMedia.h"
 #include "IrisAccessUnit.h"
+#include "IrisPicture.h"
 #include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
 
@@ -889,19 +890,15 @@ bool setUpCapture(Session *s) {
 bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     const bool wide = to.format == cc("x420") || to.format == cc("xf20");
     const uint32_t width = s->width, height = s->height;
-    const uint32_t uvSamples = (width + 1u) & ~1u;
-    const uint32_t chromaRows = (height + 1u) / 2u;
-    auto fits = [&](unsigned p, uint32_t samples, uint32_t rows) {
-        const auto &plane = to.plane[p];
-        return plane.offset <= to.size && plane.height >= rows &&
-               plane.bytesPerRow >= uint64_t(samples) * (wide ? 2u : 1u) &&
-               rows <= (to.size - plane.offset) / plane.bytesPerRow;
-    };
-    if (!width || !height || !from.bytes || to.planes != 2 ||
+    const uint64_t stride = s->captureStride, rows = s->captureHeight;
+    const iris::Picture src{from.length, {0, stride, rows},
+                            {stride * rows, stride, (rows + 1) / 2}, s->captureP010};
+    const iris::Picture dst{to.size,
+                            {to.plane[0].offset, to.plane[0].bytesPerRow, to.plane[0].height},
+                            {to.plane[1].offset, to.plane[1].bytesPerRow, to.plane[1].height}, wide};
+    if (!from.bytes || to.planes != 2 ||
         (!wide && to.format != cc("420v") && to.format != cc("420f")) ||
-        s->captureHeight < height || s->captureStride < uvSamples * (s->captureP010 ? 2u : 1u) ||
-        (uint64_t(s->captureHeight) + chromaRows) * s->captureStride > from.length ||
-        !fits(0, width, height) || !fits(1, uvSamples, chromaRows)) {
+        !src.fits(width, height) || !dst.fits(width, height)) {
         failed(62, int32_t(to.format));
         return false;
     }
@@ -912,43 +909,14 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
-    if (surface) {
-        const uint8_t *luma = from.bytes, *chroma = from.bytes + uint64_t(s->captureStride) * s->captureHeight;
-        // A 10-bit stream's player asks for x420/xf20 pixel buffers (16 bits a sample, the value in the top 10): the 8 bits the
-        // device gives widened, not copied as they are -- 8-bit samples in the low byte of each word read as black.
-        // P010 from the device is x420's layout already, row for row; into a 420v buffer its top bytes.
-        const bool p010 = s->captureP010;
-        auto row = [&](uint8_t *out, const uint8_t *in, uint32_t samples, uint64_t room) {
-            if (p010 && wide) { memcpy(out, in, uint64_t(samples) * 2 < room ? samples * 2 : uint32_t(room)); return; }
-            if (p010) {
-                const uint16_t *words = reinterpret_cast<const uint16_t *>(in);
-                const uint32_t n = samples < room ? samples : uint32_t(room);
-                for (uint32_t x = 0; x < n; ++x) out[x] = uint8_t(words[x] >> 8);
-                return;
-            }
-            if (!wide) { memcpy(out, in, samples < room ? samples : uint32_t(room)); return; }
-            uint16_t *words = reinterpret_cast<uint16_t *>(out);
-            const uint32_t n = samples < room / 2 ? samples : uint32_t(room / 2);
-            for (uint32_t x = 0; x < n; ++x) words[x] = uint16_t(in[x] << 8);
-        };
-        if (p010 && wide && to.plane[0].bytesPerRow == s->captureStride && to.plane[1].bytesPerRow == s->captureStride) {
-            // The same rows the same distance apart: each plane one copy.
-            memcpy(surface + to.plane[0].offset, luma, uint64_t(s->captureStride) * height);
-            memcpy(surface + to.plane[1].offset, chroma, uint64_t(s->captureStride) * chromaRows);
-        } else {
-            for (uint32_t y = 0; y < height; ++y)
-                row(surface + to.plane[0].offset + y * to.plane[0].bytesPerRow, luma + uint64_t(y) * s->captureStride, width,
-                    to.plane[0].bytesPerRow);
-            for (uint32_t y = 0; y < chromaRows; ++y)
-                row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, uvSamples,
-                    to.plane[1].bytesPerRow);
-        }
+    const bool copied = iris::copyPicture(width, height, src, from.bytes, dst, surface);
+    if (copied) {
         memory->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
     }
     OSSafeReleaseNULL(map);
     memory->complete();
     memory->release();
-    return surface != nullptr;
+    return copied;
 }
 
 void handOverDropped(Session *s, int64_t frame, bool wait = true);
