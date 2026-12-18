@@ -4,12 +4,13 @@
 namespace avd26 {
 struct Connection {
     task_t owner;
-    Stream stream;
+    UserParserProfile profile;
     Stage stage = Stage::Initial;
     IOLock *gate = nullptr;
     Receiver receiver;
     Queue *queue = nullptr;
     Binding bindings[48];
+    Scratch scratch[192] = {};
     bool worker = false;
     uint32_t nextSequence = 0;
 
@@ -66,7 +67,8 @@ struct Connection {
     }
 
     IOReturn create(Bytes in, uint8_t *out) {
-        if (!stream.matches(in)) return kIOReturnUnsupported;
+        Stream stream{};
+        if (word(in.data + 0x11c) != 6) return kIOReturnUnsupported;
         const auto length = word(in.data + 8) & 0xffffff;
         const auto address = wideWord(in.data + 0x148);
         if (!address || !length || length > sizeof(Session::parameterSets) ||
@@ -74,7 +76,8 @@ struct Connection {
         auto *copy = static_cast<uint8_t *>(IOMalloc(length));
         if (!copy) return kIOReturnNoMemory;
         Configuration config{};
-        const bool valid = !copyin(address, copy, length) && configuration(in, {copy, length}, config);
+        const bool valid = !copyin(address, copy, length) && configuration(in, {copy, length}, config) &&
+                           Stream::negotiate(profile, in, config, stream);
         if (valid) queue = openQueue(receiver, config, stream.height, stream.codec);
         IOFree(copy, length);
         if (!valid) return kIOReturnBadArgument;
@@ -93,6 +96,27 @@ struct Connection {
     }
 
     IOReturn map(Bytes in, uint8_t *out) {
+        if (!word(in.data)) {
+            Scratch entry, *slot = nullptr;
+            if (!entry.decode(in)) return kIOReturnUnsupported;
+            for (auto &s : scratch) {
+                if (!s.address) {
+                    if (!slot) slot = &s;
+                    continue;
+                }
+                if (entry.address < s.address + s.size && s.address < entry.address + entry.size)
+                    return kIOReturnBusy;
+            }
+            if (!slot) return kIOReturnNoSpace;
+            // Confirm both ends in the calling task. This is not a pin,
+            // and no consumer may later read or write through this token.
+            uint8_t byte;
+            if (copyin(entry.address, &byte, 1) || copyin(entry.address + entry.size - 1, &byte, 1))
+                return kIOReturnBadArgument;
+            *slot = entry;
+            slot->encode(out);
+            return kIOReturnSuccess;
+        }
         Binding *empty = nullptr;
         for (auto &b : bindings) {
             if (!b.map.refs) {
@@ -113,6 +137,11 @@ struct Connection {
     }
 
     IOReturn unmap(Bytes in) {
+        if (word(in.data + 0xac) == 1) {
+            for (auto &s : scratch)
+                if (s.address == wideWord(in.data) && s.release(in)) return kIOReturnSuccess;
+            return kIOReturnBadArgument;
+        }
         for (auto &b : bindings) {
             if (!b.map.refs || !echoesMap(in, b.map.descriptor())) continue;
             if (!b.map.removeRef(in, queue->frames.busy(word(b.map.request)))) return kIOReturnBusy;
@@ -155,7 +184,7 @@ struct Connection {
         auto *out = static_cast<uint8_t *>(a.structureOutput);
         switch (method) {
             case Method::DeviceType:
-                memcpy(out, &stream.profile.deviceType, 4);
+                memcpy(out, &profile.deviceType, 4);
                 return kIOReturnSuccess;
             case Method::Receiver: {
                 const auto result = receiver.attach(a);
@@ -178,12 +207,12 @@ struct Connection {
     }
 };
 
-Connection *connectStream(task_t owner, const Stream &stream) {
-    if (!owner || owner == kernel_task || owner != current_task() || !stream.valid()) return nullptr;
+Connection *connectStream(task_t owner, const UserParserProfile &profile) {
+    if (!owner || owner == kernel_task || owner != current_task() || !profile.valid()) return nullptr;
     auto *c = new Connection();
     if (!c) return nullptr;
     c->owner = owner;
-    c->stream = stream;
+    c->profile = profile;
     c->gate = IOLockAlloc();
     if (!c->gate) { delete c; return nullptr; }
     return c;

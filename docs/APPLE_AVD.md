@@ -1,6 +1,6 @@
 # AppleAVD interoperability notes
 
-PL213 includes an experimental Iris queue, a board IOUserClient and a
+PL214 includes an experimental Iris queue, a board IOUserClient and a
 per-connection dispatcher. There is no service binding the client yet.
 The running tablet kernel has not been updated. Safari still uses software
 decode in the recorded macOS test.
@@ -45,7 +45,7 @@ Run from the repository root with a host C++17 compiler and assertions enabled.
 ```sh
 set -eu
 tmp=$(mktemp -d)
-for f in avd_worker avd_mapping avd_create avd_frames avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
+for f in avd_sequence avd_worker avd_mapping avd_create avd_frames avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
     clang++ -std=c++17 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
         -fno-sanitize-recover=all -Ipackage/Tb710fuIris/qcom-iris/kernel \
         "scripts/tests/tb710fu_${f}_test.cpp" -o "$tmp/$f"
@@ -247,3 +247,72 @@ visible crop before binding the client. No source established a device
 type for Iris. Additional map variants, parser skip statuses, profiling,
 real port delivery and Destroy statistics remain unverified. No tablet
 kernel build, prelink, flash or Safari hardware result for PL213.
+
+## PL214 parser selection and service prerequisites
+
+### What selects a decoder
+
+On 26C5035r the AppleVideoDecoder bundle lists IOAVDHEVCDecodeCapabilities
+as a CMDependencies requirement for **both** avc1 and hvc1. Its AVC
+matching info also refers to IOAVDH264DecodeCapabilities. Both factories
+are marked paravirtualization aware with rating 400. These are distinct
+from the AVCSupported number inspected later inside the AVC plugin.
+The plugin calls IOServiceMatching for AppleAVD before IOServiceOpen.
+The installed AppleAVD.kext declares an AppleARMIODevice parent and
+specific Apple device names. Having this bundle on disk does not provide
+an Iris-backed IOService.
+
+Use the read-only preflight on the tablet as the logged-in user.
+
+```sh
+python3 scripts/tests/tb710fu_avd_registry.py
+```
+
+This version-specific check reads the plugin metadata, IORegistry and
+the local process's VideoToolbox decoder list. Exit 2 indicates missing
+prerequisites. On the original tablet system there were 35 decoders,
+including both Iris paravirtualized IDs, no AppleAVD instance, neither
+IOAVD property and neither native AVD decoder ID. Two VTDecoderXPCService
+clients were attached to the PV driver. A connection does not prove
+that a Safari request selected that decoder. Names can be truncated.
+Test in a fresh Safari process and compare the Iris picture delta against
+the inline video frame count. Do not infer GPU-process decoder selection
+from WebContent restrictions or a standalone player's behavior.
+
+### Profile and memory contracts
+
+* The kernel copies the provider field at +496 to the connection at
+  0x8d53984. Both getDeviceType and Create +0x40 read it. The AVC
+  >=13 check is insufficient. Following the AVC and HEVC factory
+  branches at 0xd6c84 and 0xdb188 through their allocation helpers
+  gives the 16 common IDs in parserAvailable. AVC 13 has no constructor
+  and both branches for 14 return null. 0x1a routes to Viola in the
+  kernel and 0x8bd78 / 0x86c78 in the plugin. Its FIFO limit is 1 MiB.
+  This makes it a useful fixture. No Iris silicon identifier or verified
+  parser-to-Iris compatibility follows from the constructor switch.
+* Open no longer requires a guessed codec, profile or visible crop.
+  Create takes a private copy of at most 4096 bytes and reads the
+  length-prefixed parameter sets. The sequence reader checks the
+  progressive 4:2:0 subset, bit depth, width and aligned height, with
+  a zero crop origin. It only parses the needed SPS prefix. It does
+  not validate an entire bitstream or support a midstream format change.
+* At 0xe0ab0 the parser creates task-local scratch space and asks to
+  map ID zero with memory type 1, map type 6 or 7 and equal lengths.
+  It reads the VA and size from the reply and deallocates the VA before
+  Unmap at 0xe0d98. The dispatcher checks the endpoints in the owning
+  task, rejects overlaps and retains only a token for exact release.
+  Iris never reads scratch as compressed input. There are 192 separate
+  scratch slots with a 64 MiB limit per request. These are experimental
+  bounds. Variant flag 0x20, other allocation shapes and non-clear
+  requests are not supported.
+* The board build defers only the VtParavirt.cpp metaclass initializer.
+  Keep AvdClient.inc in that translation unit. Host cross-compilation
+  verified that VtHost.o has no global initializer and the board's
+  defer_constructor function accepts VtParavirt.o.
+
+Ten host ASan/UBSan tests passed, including the 600-connection worker
+test and AVC High, HEVC Main, HEVC Main10 sequence negotiation at all
+three NAL length widths. The host FFmpeg comparison matched 360 frames.
+None of this exercises a real AppleVideoDecoder session. A provider
+still needs to bind an independently validated profile. Do not advertise
+the registry properties or a device type based on the test fixture.

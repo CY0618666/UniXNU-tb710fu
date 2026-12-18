@@ -11,7 +11,7 @@ int main() {
     auto open = [&] { return r.create({create,464},{reply,200},{params,6},Codec::AVC,96); };
     reply[0x48] = 128;
     reply[0x4c] = 96;
-    reply[0x40] = 13;
+    reply[0x40] = 0x1a;
     assert(!open());
     uint8_t receiver[16] = {1};
     uint64_t refs[8] = {};
@@ -24,6 +24,8 @@ int main() {
     reply[0x40] = 12;
     assert(!open());
     reply[0x40] = 13;
+    assert(!open());
+    reply[0x40] = 0x1a;
     reply[0x44] = 7;
     ParsedSession fields{};
     assert(!ParsedSession::read({reply,199}, fields));

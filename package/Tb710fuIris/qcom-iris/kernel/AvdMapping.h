@@ -7,6 +7,41 @@ inline uint64_t wideWord(const uint8_t *p) {
     return word(p) | uint64_t(word(p + 4)) << 32;
 }
 
+// User-parser work areas are allocated and deallocated by the plugin.
+// Iris never DMA-maps these regions or treats them as compressed input.
+// Keep only the information needed to rebuild an exact Unmap echo.
+struct Scratch {
+    uint64_t address = 0;
+    uint32_t size = 0, type = 0;
+    bool decode(Bytes input) {
+        if (address || !input.matches(Method::Map)) return false;
+        const auto *p = input.data;
+        const uint64_t base = wideWord(p + 24), n = wideWord(p + 32);
+        const auto kind = word(p + 20);
+        if (word(p) || !base || !n || n > (64u << 20) || ((base | n) & 4095) ||
+            base > UINT64_MAX - n || wideWord(p + 8) != n || word(p + 16) != 1 ||
+            (kind != 6 && kind != 7) || word(p + 40) != 1 || p[44]) return false;
+        *this = {base, uint32_t(n), kind};
+        return true;
+    }
+    void encode(uint8_t *out) const {
+        __builtin_memset(out, 0, 176);
+        __builtin_memcpy(out, &address, 8);
+        __builtin_memcpy(out + 0x2c, &size, 4);
+        __builtin_memcpy(out + 0x30, &size, 4);
+        __builtin_memcpy(out + 0xa8, &type, 4);
+        out[0xac] = 1;
+    }
+    bool release(Bytes input) {
+        uint8_t echo[176];
+        if (!address || !input.matches(Method::Unmap) || wideWord(input.data + 176) != 1) return false;
+        encode(echo);
+        if (!echoesMap(input, {echo, sizeof echo})) return false;
+        *this = {};
+        return true;
+    }
+};
+
 // The kernel lookup result must come from the connection's IOSurface
 // client. No addresses, DMA handles or private pointers are exported.
 struct Mapping {
@@ -16,8 +51,9 @@ struct Mapping {
 
     Bytes descriptor() const { return {reply, sizeof reply}; }
     bool matches(Bytes input) const {
-        return refs && input.matches(Method::Map) &&
-               !__builtin_memcmp(request, input.data, sizeof request);
+        // Bytes 4..7 and 45..47 are uninitialized alignment gaps.
+        return refs && input.matches(Method::Map) && word(request) == word(input.data) &&
+               !__builtin_memcmp(request + 8, input.data + 8, 37);
     }
     bool addRef(Bytes input) {
         if (!matches(input) || refs == UINT32_MAX) return false;

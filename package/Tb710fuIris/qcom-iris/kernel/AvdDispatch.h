@@ -2,10 +2,11 @@
 #pragma once
 #include "AvdMapping.h"
 #include "AvdCreate.h"
+#include "AvdSequence.h"
 
 namespace avd26 {
-// One clear stream per connection. Only the validated transport owner
-// supplies the visible crop and parser backend. No registry defaults.
+// Only the provider selects the parser ABI. The sequence and visible
+// crop become known later, at Create, from a private parameter snapshot.
 struct Stream {
     UserParserProfile profile;
     Codec codec;
@@ -16,7 +17,7 @@ struct Stream {
         if (!profile.valid() || width < 96 || height < 96 ||
             uint64_t(width) * height > 4096ull * 2176) return false;
         if (codec == Codec::AVC)
-            return profile.deviceType >= 13 && width <= 4096 && height <= 4096 && depth == 8 &&
+            return width <= 4096 && height <= 4096 && depth == 8 &&
                    (profileId == 66 || profileId == 77 || profileId == 100);
         return codec == Codec::HEVC && ((profileId == 1 && depth == 8) ||
                (profileId == 2 && (depth == 8 || depth == 10)));
@@ -26,6 +27,17 @@ struct Stream {
         return valid() && in.matches(Method::Create) && word(in.data + 0x15c) == uint32_t(codec) &&
                word(in.data + 0x11c) == 6 && word(in.data) == width &&
                word(in.data + 4) == ((height + 15u) & ~15u);
+    }
+
+    static bool negotiate(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out) {
+        if (!abi.valid() || !in.matches(Method::Create) || word(in.data + 0x11c) != 6) return false;
+        const auto codec = Codec(word(in.data + 0x15c));
+        Sequence seq{};
+        if (!Sequence::parse(codec, cfg, seq)) return false;
+        const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth};
+        if (!stream.matches(in)) return false;
+        out = stream;
+        return true;
     }
 };
 
@@ -49,7 +61,7 @@ inline bool permitted(Stage stage, Method method) {
 // returning it. Nothing here publishes or matches an IOService.
 #ifdef KERNEL
 struct Connection;
-Connection *connectStream(task_t owner, const Stream &stream);
+Connection *connectStream(task_t owner, const UserParserProfile &profile);
 IOReturn dispatch(Connection *c, IOExternalMethodArguments &args);
 void disconnectStream(Connection *c);
 #endif
@@ -65,7 +77,7 @@ class Tb710fuIrisAVDClient : public IOUserClient {
     void shutdownConnection();
 public:
     bool initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) override;
-    bool bind(const avd26::Stream &stream);
+    bool bind(const avd26::UserParserProfile &profile);
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override;
     IOReturn clientClose() override;

@@ -308,7 +308,7 @@ void IOFree(void *p, unsigned) { free(p); }
 #include "AvdDispatch.inc"
 int main() {
     using namespace avd26;
-    Stream stream{{13, 0, 1, 0, 1048576}, Codec::AVC, 128, 96, 100, 8};
+    UserParserProfile profile{0x1a, 0, 1, 0, 1048576};
     auto put = [](uint8_t *p, uint32_t v) { memcpy(p, &v, 4); };
     uint8_t lookup[0xc68] = {};
     put(lookup, 0x20000);
@@ -329,11 +329,11 @@ int main() {
     IOMemoryDescriptor surface;
     surface.data.resize(18432);
     expected = &surface;
-    assert(!connectStream(22, stream));
+    assert(!connectStream(22, profile));
     // Exercise thread start failure, empty EOS, cancellation with a pending
     // surface, port failure, normal completion and terminal CAPTURE failure.
     for (unsigned it = 0; it < 600; ++it) {
-        auto *c = connectStream(21, stream);
+        auto *c = connectStream(21, profile);
         assert(c);
         IOExternalMethodArguments a;
         a.in[8] = 3;
@@ -349,24 +349,47 @@ int main() {
             b.asyncWakePort = 0;
             return dispatch(c, b);
         };
-        assert(!call(Method::DeviceType, zero) && word(out) == 13);
+        assert(!call(Method::DeviceType, zero) && word(out) == 0x1a);
         assert(call(Method::CryptSession, zero) == kIOReturnUnsupported);
         a.structureInputDescriptor = &a;
         assert(dispatch(c, a) == kIOReturnBadArgument);
         a.structureInputDescriptor = nullptr;
         assert(!dispatch(c, a) && dispatch(c, a) == kIOReturnNotReady);
-        uint8_t params[5] = {0, 0, 0, 1, 0x67}, sample[5] = {0, 0, 0, 1, 0x65};
-        uint8_t req[464] = {128, 0, 0, 0, 96, 0, 0, 0, 5, 0, 0, 4, 4};
+        uint8_t params[] = {0,0,0,8,0x67,66,0,30,0xf4,0x10,0x6c,0x80,0,0,0,2,0x68,0x80};
+        uint8_t sample[5] = {0, 0, 0, 1, 0x65};
+        uint8_t req[464] = {128, 0, 0, 0, 96, 0, 0, 0, sizeof params, 0, 0, 4, 4};
         req[0x11c] = 6;
         req[0x15c] = 1;
         uintptr_t ptr = (uintptr_t)params;
         memcpy(req + 0x148, &ptr, 8);
         failStart = it % 6 == 0;
+        req[4] = 112;
+        assert(call(Method::Create, req) == kIOReturnBadArgument && active == 0);
+        req[4] = 96;
         auto result = call(Method::Create, req);
         if (failStart)
             assert(result == kIOReturnNoResources && !active && !wideWord(out + 16));
         else {
             assert(!result && active == 3);
+            assert(word(out + 0x40) == profile.deviceType);
+            if (it == 1) {
+                alignas(4096) static uint8_t pool[193][4096];
+                uint8_t alloc[48] = {}, unmap[184] = {};
+                put(alloc + 8, 4096);
+                put(alloc + 16, 1);
+                put(alloc + 20, 7);
+                put(alloc + 32, 4096);
+                alloc[40] = 1;
+                for (unsigned i = 0; i < 193; ++i) {
+                    uintptr_t base = uintptr_t(pool[i]);
+                    memcpy(alloc + 24, &base, 8);
+                    assert(call(Method::Map, alloc) == (i == 192 ? kIOReturnNoSpace : kIOReturnSuccess));
+                    if (!i) memcpy(unmap, out, 176);
+                }
+                unmap[176] = 1;
+                assert(!call(Method::Unmap, unmap) && !call(Method::Map, alloc));
+                assert(call(Method::Map, alloc) == kIOReturnBusy);
+            }
             if (it % 6 == 1)
                 assert(!call(Method::Destroy, zero));
             else {

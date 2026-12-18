@@ -3,6 +3,20 @@
 #include "AvdWire.h"
 
 namespace avd26 {
+// 26C5035r arm64e. Both clear decoder factories must reach an actual
+// allocation, not merely a named case which logs and returns nullptr.
+// These are parser ABI identifiers, not a hardware detection mechanism.
+constexpr bool parserAvailable(uint32_t type) {
+    switch (type) {
+        case 0x1a: case 0x12d: case 0x134: case 0x13c:
+        case 0x190: case 0x191: case 0x192: case 0x194:
+        case 0x1a0: case 0x1a1: case 0x1a8: case 0x1b0:
+        case 0x1b1: case 0x1b8: case 0x1c0: case 0x1c8:
+            return true;
+        default: return false;
+    }
+}
+
 // Output for the clear, single-view user-parser path only. The plug-in
 // fills its own sequence properties after the IOConnect call. Do not
 // populate them from a guess about an Apple device.
@@ -11,8 +25,9 @@ struct UserParserProfile {
     uint64_t maxInstructionEntryBytes;
 
     bool valid() const {
-        return deviceType && deviceCount && !parameter22 && property10 <= 1 &&
-               (maxInstructionEntryBytes == 0x100000 || maxInstructionEntryBytes == 0x800000);
+        if (!parserAvailable(deviceType) || !deviceCount || parameter22 || property10 > 1) return false;
+        // Only Viola has a single FIFO size in this collection.
+        return maxInstructionEntryBytes == (deviceType == 0x1a ? 0x100000u : 0x800000u);
     }
     // AVC and HEVC in 26C5035r use the large FIFO only above 2024
     // complete groups of 4096 coded pixels and only if available.

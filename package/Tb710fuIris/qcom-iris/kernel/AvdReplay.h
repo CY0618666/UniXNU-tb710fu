@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "AvdTransfer.h"
+#include "AvdCreate.h"
 
 namespace avd26 {
 // Single-use, serialized replay of the direct IOSurface path. A new
@@ -28,8 +29,8 @@ struct ParsedSession {
     // Restrict replay to the ordinary single-view path. This is a
     // necessary condition, not a way to manufacture a device profile.
     bool supportsReplay(Codec codec) const {
-        if (!deviceType || width < 64 || height < 64 || onDemand || layers > 1) return false;
-        if (codec == Codec::AVC) return deviceType >= 13 && width <= 4096 && height <= 4096;
+        if (!parserAvailable(deviceType) || width < 64 || height < 64 || onDemand || layers > 1) return false;
+        if (codec == Codec::AVC) return width <= 4096 && height <= 4096;
         return codec == Codec::HEVC && !separatePlane && chromaFormat == 1 &&
                lumaDepthMinus8 == chromaDepthMinus8 && (lumaDepthMinus8 == 0 || lumaDepthMinus8 == 2) &&
                (ctbSize == 16 || ctbSize == 32 || ctbSize == 64);

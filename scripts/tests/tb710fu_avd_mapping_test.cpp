@@ -11,7 +11,7 @@ static void put(uint8_t *p, uint32_t value) {
 }
 
 int main() {
-    Stream stream{{13,0,1,0,1048576}, Codec::AVC, 128, 96, 100, 8};
+    Stream stream{{0x1a,0,1,0,1048576}, Codec::AVC, 128, 96, 100, 8};
     uint8_t create[464] = {128,0,0,0,96};
     create[0x15c] = 1;
     create[0x11c] = 6;
@@ -60,6 +60,8 @@ int main() {
         lookup[at] ^= 1;
     }
     assert(bind() && !bind());
+    request[5] = request[46] = 7;
+    assert(m.matches(req));
     assert(!wideWord(m.reply) && word(m.reply+0x98) == 7 && word(m.reply+0x38) == 12288);
     assert(word(m.reply+0x50) == 128 && word(m.reply+0x68) == 64 &&
            word(m.reply+0x74) == 48 && word(m.reply+0x80) == 6144);
@@ -105,4 +107,25 @@ int main() {
     command[16]--;
     put(command+0x160,4097);
     assert(!m.covers(cmd,4097) && !sample.sample(cmd).data);
+
+    Scratch scratch;
+    put(request,0);
+    put(request+8,4096);
+    put(request+16,1);
+    put(request+20,6);
+    request[42] = 0;
+    assert(scratch.decode(req) && scratch.size == 4096 && scratch.address == 0x10000);
+    scratch.encode(drop);
+    assert(word(drop+0x2c) == scratch.size && word(drop+0xac) == 1);
+    assert(!scratch.release(unmap));
+    drop[176] = 1;
+    drop[4]++;
+    assert(!scratch.release(unmap));
+    drop[4]--;
+    assert(scratch.release(unmap) && !scratch.release(unmap));
+    request[44] = 0x20;
+    assert(!scratch.decode(req));
+    request[44] = 0;
+    request[32] = 1;
+    assert(!scratch.decode(req));
 }

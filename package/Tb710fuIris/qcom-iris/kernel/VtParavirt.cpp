@@ -38,6 +38,11 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
+// All board video metaclasses must live in the translation unit whose
+// initializer is deferred to vt_paravirt_attach by build-tb710fu-iris.py.
+#include "AvdDispatch.h"
+#include "AvdClient.inc"
+
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
 extern "C" {

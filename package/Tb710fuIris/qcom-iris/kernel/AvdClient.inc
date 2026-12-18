@@ -14,11 +14,11 @@ bool Tb710fuIrisAVDClient::initWithTask(task_t task, void *token, UInt32 type, O
     return true;
 }
 
-bool Tb710fuIrisAVDClient::bind(const avd26::Stream &stream) {
+bool Tb710fuIrisAVDClient::bind(const avd26::UserParserProfile &profile) {
     if (!lifetime) return false;
     IOLockLock(lifetime);
     const bool ok = !closing && !connection &&
-                    (connection = avd26::connectStream(owner, stream)) != nullptr;
+                    (connection = avd26::connectStream(owner, profile)) != nullptr;
     IOLockUnlock(lifetime);
     return ok;
 }

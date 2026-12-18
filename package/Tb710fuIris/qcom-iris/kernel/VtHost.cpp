@@ -2800,7 +2800,6 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
 #include "AvdQueue.inc"
 #include "AvdSurface.inc"
 #include "AvdDispatch.inc"
-#include "AvdClient.inc"
 
 extern "C" {
 
