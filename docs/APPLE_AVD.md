@@ -1,9 +1,8 @@
 # AppleAVD interoperability notes
 
-PL214 includes an experimental Iris queue, a board IOUserClient and a
-per-connection dispatcher. There is no service binding the client yet.
-The running tablet kernel has not been updated. Safari still uses software
-decode in the recorded macOS test.
+The board now provides an opt-in Iris service and a per-connection
+IOUserClient. See [tablet validation](#tablet-validation) for the current
+status. Earlier sections record the evidence available at each revision.
 
 ## Evidence boundary
 
@@ -11,7 +10,7 @@ Static inspection of the AppleVideoDecoder bundle executable on macOS 27.3
 26C5035r, SHA-256
 `a1e6841a93ce1c79fc8603972cdf4ac532afc6109893faf66b7d811699108759`.
 The call sizes agree between arm64e and arm64e.x1. Locations below refer
-to arm64e. No successful AppleAVD driver exchange was captured. The PL212
+to arm64e. The original static analysis had no live trace. The PL212
 and PL213 sections supersede earlier inferences with driver-side evidence.
 
 * The selector sizes in AvdWire.h are input sizes and requested reply
@@ -316,3 +315,139 @@ three NAL length widths. The host FFmpeg comparison matched 360 frames.
 None of this exercises a real AppleVideoDecoder session. A provider
 still needs to bind an independently validated profile. Do not advertise
 the registry properties or a device type based on the test fixture.
+
+## Tablet validation
+
+These results apply to macOS 27.3 build 26C5035r. The normal PV transport
+remains available. The experimental AppleAVD service handles clear
+progressive AVC and HEVC only. Registration is opt-in for the current
+boot. Use the following on the tablet after login, with Safari closed.
+Reboot to return to the default transport.
+
+```sh
+sudo sysctl kern.tb710fu_iris33_avd=1
+python3 scripts/tests/tb710fu_avd_registry.py
+sysctl -n hw.tb710fu_iris33_status
+```
+
+* PL215 published `Tb710fuIrisAVD` with parser ABI 26, a 1 MiB FIFO and
+  one device. The IORegistry dictionaries were present under IOResources
+  but neither had a render ID. PL216 attaches the service to the board's
+  NativeAdrenoMetal accelerator. Both keys then returned one render ID.
+  On this system the Python process still enumerated 35 decoders with
+  no native AVD ID (exit 2), even when the Safari session reached the
+  native AppleVideoDecoder plugin. This is a process-specific check.
+* A direct PL216 client using the tablet's real IOSurfaces, Iris queue
+  and Mach callbacks completed 60 AVC, 60 HEVC and 240 Main10 frames.
+  Safari failed the first pool map with `0xe00002c7`. The plugin sets a
+  boolean at request offset 41 for reference surfaces. PL217 accepts
+  both values and retains the map flags for exact duplicate matching.
+* PL217 reached the first pool lookup in WebKit.GPU but direct lookup
+  returned `0xe00002e2`. In VTDecoderXPCService, inline HEVC delivered
+  seven or eight pictures before a repeated lookup returned
+  `0xe00002c2`. In a separate 120-lookup test, two direct lookups
+  succeeded and the other 118 succeeded through a Mach send right.
+* PL218 and PL219 reuse the PV import operation for these two cases.
+  Only the calling task's existing IOSurface client can supply a send
+  right. The importer drops the temporary right on success or failure.
+  The returned ID, protection, compression, plane extents and strides
+  must still pass validation. A submit must match a live coded mapping
+  and destination in the same connection.
+* The HEVC Main10 plugin requested linear `p420`. A 3840 by 2160
+  CoreVideo buffer had two 5120-byte strides. A pixel transfer from
+  `x420` confirmed three consecutive 10-bit components per little-endian
+  32-bit word. PL219 packs both luma and interleaved chroma, clearing
+  unused bits at the end of each active row.
+* On PL219, both 60-picture 1080p clips ended with 61 pictures through
+  Iris. The plugin sent Unmap after Destroy, resulting in 168 errors for
+  AVC and 122 for HEVC. PL220 discards the actual mappings at teardown
+  and retains descriptors to match late releases. The same clips then
+  completed without errors. The 240-picture Main10 test still delivered
+  only 56 and 103 pictures in two runs.
+* PL221 allows up to three workers to copy large captures in parallel.
+  The decoder retires the copies in order and waits for workers on
+  shutdown. A direct client delivered 12 HEVC pictures with repeated
+  surface registration and 60 Main10 pictures. Both drained and closed
+  with no bad callbacks.
+
+### PL221 Safari playback
+
+The tablet built kernel revision `79d770a` locally. The two B-slot
+readbacks matched the signed images and the running kernel reported
+UUID `4F69ED4F-114A-3A85-8D61-523954634486`. Safari opened a loopback
+HTML video page. The AppleVideoDecoder logs identified the native plugin
+and the Iris counters measured input, decoded pictures and delivery.
+
+The first AVC run overlapped two additional media closes during startup
+and failed the isolation check. The repeat and the HEVC run each completed
+60 pictures plus one additional picture, with distinct pixel samples.
+Between the AVC runs, VTDecoderXPCService also attempted a 512 by 512
+HEVC tile session. Create and subsequent cleanup failed. The two errors
+remain in the cumulative AVD counter. Tile mode is unverified and outside
+the supported progressive video path.
+
+Each foreground run below played an eight-second, 240-picture, 30 fps
+clip to the end. Input, Iris output and AVD delivery each increased by
+241 across two sessions. Two opens matched two closes and there were
+no new AVD errors, media ioctl errors or video faults. The extra picture
+is consistent with a separate one-picture session previously observed
+at the end of the clip. It does not count as a displayed frame.
+
+| Clip | Scroll | Distinct canvas samples | Last presentedFrames | Scroll p95 / max (ms) |
+| --- | --- | ---: | ---: | ---: |
+| AVC 1080p | yes | 14 | 149 | 12 / 303 |
+| HEVC 1080p | yes | 12 | 151 | 11 / 307 |
+| Main10 2160p | no | 14 | 173 | — |
+| AVC 1080p | yes | disabled | 240 | 8 / 52 |
+| HEVC 1080p | yes | disabled | 240 | 9 / 42 |
+| Main10 2160p | no | disabled | 240 | — |
+| Main10 2160p | yes | disabled | 231 | 15 / 120 |
+
+A separate Main10 timing run lost foreground visibility and reported
+255 pictures in three sessions. It failed the test and was repeated.
+Reading pixels every tenth callback adds substantial work. Compare
+timings with readbacks disabled. Safari frequently reported zero for
+both counters in getVideoPlaybackQuality(). Use the last
+requestVideoFrameCallback presentedFrames value as a compositor metric.
+It cannot establish what the panel displayed. Scroll intervals here
+measure requestAnimationFrame during scripted scrolling. Long intervals
+remain, especially during 4K playback.
+
+In separate 1080p runs, the page sought to 5 seconds after the first
+second and back to 2 seconds after passing 6 seconds. Both clips returned
+to the requested interval and reached the end. AVC delivered 291 pictures
+and HEVC delivered 276, matching input and Iris output with no new errors.
+After closing the test tabs the system-wide media totals were 38 opens,
+38 closes and zero ioctl errors. No freeze occurred during this test.
+Long-term stability, protected media and playback on arbitrary sites
+remain unverified.
+
+### Repeat the Safari test
+
+Use Python 3.13 and a local, clear, moving MP4 of known length below
+25 seconds. Stop other playback, keep the test tab visible and run one
+clip at a time. For example, for a 60-picture clip run
+
+```sh
+python3.13 scripts/tests/tb710fu_safari_inline.py /path/to/clip.mp4 60
+python3.13 scripts/tests/tb710fu_safari_inline.py /path/to/eight-seconds.mp4 240 --scroll --timing-only
+```
+
+The script serves only that clip and its inline video page on loopback.
+It checks the ended event, distinct canvas samples and the change in
+kernel counters through teardown. It expects one new session or the
+observed two-session pattern with one extra picture. It checks balanced
+opens and closes, matching counts for input, AVD delivery and Iris output,
+and zero new AVD or media ioctl errors. The counters are system-wide and cumulative.
+An open client or a hardware capability flag alone cannot verify playback.
+Run with pixel checks first. The optional `--timing-only` flag skips
+canvas validation. The pass flag measures the decode and lifecycle checks
+above. Inspect presentation and scroll metrics separately.
+
+In `iris33-avd`, `map_fault` retains the last failure stage. Values 1
+and 2 indicate an unsupported coded or surface request, 3 a direct
+lookup, 4 layout, 5 missing owner client, 6 export and 7 import.
+`submit_fault` values 1 through 4 denote command shape, plugin status,
+sample length and sequence. Values 5 through 9 denote missing destination,
+missing coded mapping, selection mismatch, busy queue and other submission
+failure. These values persist after subsequent successes.
