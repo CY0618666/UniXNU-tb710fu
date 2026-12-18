@@ -34,6 +34,23 @@ struct Queue {
         IOMemoryDescriptor *memory;
         iris::Picture layout;
     } targets[16] = {};
+    // The queue owner assigns each dequeued capture and retained target
+    // to one copier. Only the owner notifies, retires and requeues, in
+    // capture order. No VPU buffers are allocated by these workers.
+    struct Copy {
+        Queue *owner = nullptr;
+        ::Event event{};
+        unsigned slot = 0;
+        bool ready = false, done = false, success = false;
+    } copies[3];
+    unsigned copiers = 0, firstCopy = 0, pending = 0;
+    bool stopping = false;
+    // Called under session.lock. Hold EOS until earlier copies retire.
+    bool completed() const { return pending && copies[firstCopy].done; }
+    bool canPop() const {
+        return session.eventHead != session.eventTail &&
+               (!pending || (pending < copiers && session.events[session.eventTail % 64].kind != MediaEvtEvent));
+    }
     uint64_t progressAt = 0;
     bool hevc = false, first = true, draining = false, failed = false, eos = false;
     bool portFailed = false;
@@ -159,12 +176,11 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     return kIOReturnSuccess;
 }
 
-static bool deliver(Queue *q, const ::Event &e) {
+static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     Session *s = &q->session;
-    const auto *frame = q->frames.find(e.sec);
     auto &src = s->capture[e.index];
-    if (!frame || !src.buffer || !src.bytes || e.bytesused > src.length) return false;
-    auto &target = q->targets[frame->slot()];
+    if (!src.buffer || !src.bytes || e.bytesused > src.length) return false;
+    auto &target = q->targets[slot];
     auto *memory = target.memory;
     const uint64_t stride = s->captureStride, rows = s->captureHeight;
     const iris::Picture layout{src.length, {0, stride, rows},
@@ -178,7 +194,58 @@ static bool deliver(Queue *q, const ::Event &e) {
                         !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, target.layout.bytes);
     OSSafeReleaseNULL(map);
     const auto result = memory->complete();
-    if (!copied || result) return false;
+    return copied && !result;
+}
+
+static void copyWorker(void *arg, wait_result_t) {
+    auto &job = *static_cast<Queue::Copy *>(arg);
+    auto *q = job.owner;
+    auto &s = q->session;
+    IOLockLock(s.lock);
+    while (!q->stopping) {
+        if (!job.ready) {
+            IOLockSleep(s.lock, &job, THREAD_UNINT);
+            continue;
+        }
+        job.ready = false;
+        IOLockUnlock(s.lock);
+        const bool ok = copyCapture(q, job.event, job.slot);
+        IOLockLock(s.lock);
+        job.success = ok;
+        job.done = true;
+        IOLockWakeup(s.lock, &s.events, false);
+    }
+    --q->copiers;
+    IOLockWakeup(s.lock, &q->copiers, false);
+    IOLockUnlock(s.lock);
+    thread_terminate(current_thread());
+}
+
+static void startCopies(Queue *q) {
+    auto &s = q->session;
+    if (uint64_t(s.width) * s.height < 1280u * 720u) return;
+    for (auto &job : q->copies) {
+        job.owner = q;
+        thread_t thread;
+        if (kernel_thread_start(copyWorker, &job, &thread) != KERN_SUCCESS) break;
+        ++q->copiers;
+        thread_deallocate(thread);
+    }
+}
+
+static void stopCopies(Queue *q) {
+    auto *lock = q->session.lock;
+    IOLockLock(lock);
+    q->stopping = true;
+    for (auto &job : q->copies) IOLockWakeup(lock, &job, false);
+    while (q->copiers) IOLockSleep(lock, &q->copiers, THREAD_UNINT);
+    IOLockUnlock(lock);
+}
+
+static bool deliver(Queue *q, const ::Event &e) {
+    const auto *frame = q->frames.find(e.sec);
+    if (!frame) return false;
+    auto &target = q->targets[frame->slot()];
     if (Notification::send(q->ref, *frame)) {
         q->portFailed = true;
         return false;
@@ -208,12 +275,22 @@ Step pump(Queue *q) {
     Session *s = &q->session;
     IOLockLock(s->lock);
     const bool overflow = s->eventOverflow;
-    const bool ready = s->eventTail != s->eventHead;
+    const bool completed = q->completed();
+    const bool ready = !completed && q->canPop();
     ::Event e{};
+    bool success = true;
+    if (completed) {
+        auto &job = q->copies[q->firstCopy];
+        success = job.success;
+        e = job.event;
+        job.done = false;
+        q->firstCopy = (q->firstCopy + 1) % q->copiers;
+        --q->pending;
+    }
     if (ready) e = s->events[s->eventTail++ % 64];
     IOLockUnlock(s->lock);
-    if (overflow) return fail();
-    if (!ready) {
+    if (overflow || !success) return fail();
+    if (!ready && !completed) {
         if (q->progressAt) {
             uint64_t timeout;
             nanoseconds_to_absolutetime(5000000000ull, &timeout);
@@ -223,6 +300,7 @@ Step pump(Queue *q) {
     }
     if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
         if (s->captureStreaming || !setUpCapture(s, false)) return fail();
+        startCopies(q);
         if (q->draining && decoderCommand(s, DecCmdStop)) return fail();
         q->progressAt = mach_absolute_time();
         return Step::Progress;
@@ -238,9 +316,30 @@ Step pump(Queue *q) {
         s->output[e.index].queued = false;
         return Step::Progress;
     }
-    if (e.type != TypeCaptureMplane || e.index >= s->captureCount ||
-        !s->capture[e.index].queued) return fail();
-    s->capture[e.index].queued = false;
+    if (!completed) {
+        if (e.type != TypeCaptureMplane || e.index >= s->captureCount ||
+            !s->capture[e.index].queued) return fail();
+        s->capture[e.index].queued = false;
+        if (e.bytesused) {
+            const auto *frame = q->frames.find(e.sec);
+            if (!frame) return fail();
+            if (q->copiers) {
+                // Reject a repeated timestamp before another writer
+                // could touch the same destination.
+                for (unsigned i = 0; i < q->pending; ++i)
+                    if (q->copies[(q->firstCopy + i) % q->copiers].slot == frame->slot()) return fail();
+                IOLockLock(s->lock);
+                auto &job = q->copies[(q->firstCopy + q->pending++) % q->copiers];
+                job.event = e;
+                job.slot = frame->slot();
+                job.ready = true;
+                IOLockWakeup(s->lock, &job, false);
+                IOLockUnlock(s->lock);
+                return Step::Progress;
+            }
+            if (!copyCapture(q, e, frame->slot())) return fail();
+        }
+    }
     if (e.bytesused) {
         if (!deliver(q, e)) return fail();
         q->progressAt = q->frames.idle() && !q->draining ? 0 : mach_absolute_time();

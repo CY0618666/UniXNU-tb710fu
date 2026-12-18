@@ -50,7 +50,7 @@ struct Connection {
             IOLockLock(s.lock);
             const bool timed = c->queue->progressAt != 0;
             IOLockUnlock(c->gate);
-            if (s.eventTail == s.eventHead && !s.eventOverflow) {
+            if (!c->queue->completed() && !c->queue->canPop() && !s.eventOverflow) {
                 if (timed) {
                     uint64_t deadline;
                     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
@@ -62,6 +62,9 @@ struct Connection {
             IOLockUnlock(s.lock);
             IOLockLock(c->gate);
         }
+        // Target and capture storage must outlive every copy, including
+        // cancellation, a bad event or an undeliverable notification.
+        stopCopies(c->queue);
         if (c->stage == Stage::Failed) {
             activity.fail(uint32_t(Method::Submit), kIOReturnIOError);
             failPending(c->queue);

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 #include <cstdlib>
+#include <atomic>
 using namespace std;
 using io_user_reference_t = uint64_t;
 using OSAsyncReference64 = uint64_t[8];
@@ -51,7 +52,8 @@ struct IOExternalMethodArguments {
     uint32_t structureInputSize = 16, structureOutputSize = 4;
 };
 int failures = 0;
-int sends = 0, releases = 0, flushes = 0, sendErr = 0;
+int sends = 0, releases = 0, sendErr = 0;
+atomic<int> flushes{0};
 uint64_t lastSeq;
 int clients = 0;
 int holderRefs = 0, portRefs = 0, imported = 0, shareMode = 0;
@@ -86,7 +88,7 @@ struct IOUserClient {
             ++failures;
         lastSeq = a[1];
         ++sends;
-        flushes = 0;
+        if (!a[2]) flushes -= 2;
         return sendErr;
     }
     static int releaseAsyncReference64(uint64_t *r) {
@@ -198,7 +200,7 @@ struct Session {
          eventOverflow = false;
     unsigned eventHead = 0, eventTail = 0;
     Event events[64];
-    Mapped output[4], capture[2];
+    Mapped output[4], capture[3];
     uint8_t parameterSets[4096];
     IOLock *lock = nullptr;
     void push(Event e) { events[eventHead++ % 64] = e; }
@@ -224,12 +226,19 @@ enum { KERN_SUCCESS, THREAD_UNINT, kMillisecondScale, kIOReturnNotPermitted = 40
 using thread_t = int;
 using wait_result_t = int;
 thread worker;
+vector<thread> copyThreads;
+int threadLimit = -1;
 bool failStart = false;
 int kernel_thread_start(void (*fn)(void *, int), void *p, thread_t *t) {
     if (failStart)
         return -1;
     *t = 1;
-    worker = thread(fn, p, 0);
+    if (threadLimit < 0) worker = thread(fn, p, 0);
+    else {
+        if (!threadLimit) return -1;
+        --threadLimit;
+        copyThreads.emplace_back(fn, p, 0);
+    }
     return 0;
 }
 void thread_deallocate(int) {}
@@ -347,8 +356,73 @@ void *IOMallocZero(unsigned n) { return calloc(1, n); }
 void IOFree(void *p, unsigned) { free(p); }
 #include "AvdSurface.inc"
 #include "AvdDispatch.inc"
+static void checkCopies(int limit, bool cancel) {
+    using namespace avd26;
+    Queue queue{};
+    auto &s = queue.session;
+    s.lock = IOLockAlloc();
+    s.width = 1280;
+    s.height = 720;
+    s.captureHeight = 720;
+    s.captureStride = 1280;
+    s.captureStreaming = true;
+    s.captureCount = 3;
+    queue.ref[0] = 77; queue.ref[1] = 1; queue.ref[2] = 3;
+    queue.draining = true;
+    const uint32_t bytes = 1280*720*3/2;
+    IOMemoryDescriptor dst[3];
+    for (unsigned i=0; i<3; ++i) {
+        s.capture[i].alloc(bytes);
+        s.capture[i].queued = true;
+        memset(s.capture[i].bytes, i+7, bytes);
+        dst[i].data.resize(bytes);
+        dst[i].retain();
+        Submission sub{};
+        sub.sequence = 15+i;
+        sub.selected = sub.alternate = i+1;
+        SurfaceRecord rec{};
+        rec.key = rec.surfaceId = i+1;
+        const auto tag = queue.frames.reserve(sub,rec);
+        assert(tag);
+        queue.targets[sub.slot()] = {&dst[i], {bytes,{0,1280,720},{1280*720,1280,360},false}};
+        s.push({MediaEvtDqbuf,TypeCaptureMplane,i,bytes,i == 2 ? 64u : 0u,tag});
+    }
+    s.push({MediaEvtEvent,EventEos});
+    threadLimit = limit;
+    startCopies(&queue);
+    assert(queue.copiers == unsigned(limit));
+    int sent = 0;
+    for (;;) {
+        const auto step = pump(&queue);
+        assert(step != Step::Failed);
+        if (cancel || step == Step::Drained) break;
+        if (step == Step::Delivered) {
+            assert(lastSeq == unsigned(15+sent));
+            assert(dst[sent].data.back() == 7+sent);
+            ++sent;
+        }
+        if (step == Step::Idle) this_thread::yield();
+    }
+    stopCopies(&queue);
+    for (auto &t : copyThreads) t.join();
+    copyThreads.clear();
+    if (!cancel) assert(sent == 3 && queue.frames.idle() && !queue.pending && !s.capture[2].queued);
+    for (auto &target : queue.targets) releaseTarget(target);
+    for (auto &d : dst) assert(d.refs == 1 && !d.wired);
+    IOLockFree(s.lock);
+    threadLimit = -1;
+    sends = 0;
+    flushes = 0;
+}
 int main() {
     using namespace avd26;
+    for (int n=0; n<=3; ++n) {
+        checkCopies(n, false);
+        checkCopies(n, true);
+    }
+    // Four full runs plus the synchronous first frame without helpers.
+    assert(activity.delivered == 13);
+    activity = {};
     UserParserProfile profile = irisParser;
     auto put = [](uint8_t *p, uint32_t v) { memcpy(p, &v, 4); };
     uint8_t lookup[0xc68] = {};
