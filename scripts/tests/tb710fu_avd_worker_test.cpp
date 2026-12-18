@@ -336,6 +336,7 @@ int surfaceMethod(IOUserClient *c, unsigned selector, const uint64_t *id, int co
         ++imported;
     } else {
         assert(selector == SurfaceLookup && *id == lookupReply[0x18]);
+        if (shareMode == 5) return kIOReturnBadArgument;
         if (shareMode) return kIOReturnNotPermitted;
     }
     memcpy(data, lookupReply, size);
@@ -441,7 +442,7 @@ int main() {
                     assert(call(Method::Map, map) == kIOReturnNotPermitted);
                     assert(!holderRefs && !portRefs && !clients);
                 }
-                shareMode = it % 2 ? 4 : 0;
+                shareMode = it % 2 ? (it % 4 == 1 ? 4 : 5) : 0;
                 assert(!call(Method::Map, map) && !call(Method::Map, map) && clients == 1);
                 assert(!holderRefs && !portRefs);
                 memcpy(drop, out, 176);
