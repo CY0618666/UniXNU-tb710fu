@@ -520,3 +520,31 @@ lookup, 4 layout, 5 missing owner client, 6 export and 7 import.
 sample length and sequence. Values 5 through 9 denote missing destination,
 missing coded mapping, selection mismatch, busy queue and other submission
 failure. These values persist after subsequent successes.
+
+### PL226 Safari Today alignment panic
+
+The reproducer is a fresh Safari window with only the China iPhone Today
+page at `https://apps.apple.com/cn/iphone/today`. Reload in the same tab,
+then navigate to a blank page and quit. Retain raw CDC bytes. Duplicate
+serial characters can hide panic lines from a text filter.
+
+With PL225, software decoding and PV registration alone had zero Iris
+output on this page. Enabling AppleAVD reproduced a kernel alignment abort
+on reload. PC in memcpy stored a pair at x3 + 32, where x3 was the end of
+an 886-byte active row minus 64. The resulting address ended in 0x556.
+The return site matched the same-format row copy in IrisPicture.h.
+PL226 uses aligned multiples of 64 for bulk copies and byte accesses for
+the remainder. Padding stays untouched.
+
+Tablet build 0c7185f booted with UUID E8499C38-1432-3443-A99B-722291B114A3
+and both transports active. Three page loads on 26C5035r delivered all
+1,459 AVD submissions across 27 creates. The system-wide unsupported
+counter increased once during the first interval. After quit, media opens
+and closes were both 30 with zero live buffers and no media ioctl errors.
+The 896 by 672 capture with stride 896 appeared in CDC again.
+
+Both 4K scroll runs saw 240 of 240 page frames. The first failed the
+strict counter check with four creates and 243 deliveries. The second
+passed with two creates and 241 deliveries. Both had 9 ms p95 animation
+intervals and maxima of 32 and 29 ms respectively. No changes were made
+to the acceptance criteria. Profile 4 alpha remains unsupported.
