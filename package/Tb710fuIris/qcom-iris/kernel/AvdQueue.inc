@@ -200,6 +200,21 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     return kIOReturnSuccess;
 }
 
+// On TB710FU, the full capture allocation is wired by mapBuffer and
+// the entire held destination is prepared and mapped below. Synchronize
+// these kernel VAs with the same XNU PoC operation used for physical
+// segments, avoiding page walks and thousands of per-page barriers.
+static bool syncPicture(IOMemoryDescriptor *memory, const uint8_t *base, uint64_t bytes) {
+    if (!base || !bytes || bytes > memory->getLength()) return false;
+#if defined(KERNEL) && defined(__arm64__) && !defined(__ARM_COHERENT_IO__)
+    if (bytes >= (8u << 20)) {
+        FlushPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(base), bytes);
+        return true;
+    }
+#endif
+    return !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+}
+
 static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     Session *s = &q->session;
     auto &src = s->capture[e.index];
@@ -209,13 +224,13 @@ static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     const uint64_t stride = s->captureStride, rows = s->captureHeight;
     const iris::Picture layout{src.length, {0, stride, rows},
                                {stride * rows, stride, (rows + 1) / 2}, s->captureP010};
-    if (!memory || src.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, src.length) ||
+    if (!memory || !syncPicture(src.buffer, src.bytes, src.length) ||
         memory->prepare() != kIOReturnSuccess) return false;
     auto *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     auto *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     const bool copied = dst && map->getLength() >= target.layout.bytes &&
                         iris::copyPicture(s->width, s->height, layout, src.bytes, target.layout, dst) &&
-                        !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, target.layout.bytes);
+                        syncPicture(memory, dst, target.layout.bytes);
     OSSafeReleaseNULL(map);
     const auto result = memory->complete();
     return copied && !result;

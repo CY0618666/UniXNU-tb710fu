@@ -63,6 +63,7 @@ using namespace vtwire;
 extern "C" {
 
 int proc_selfpid(void);
+void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 

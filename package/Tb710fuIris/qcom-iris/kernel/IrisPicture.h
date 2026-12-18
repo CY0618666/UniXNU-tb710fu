@@ -8,18 +8,27 @@ namespace iris {
 // size copies keep unaligned rows safe and never cross the active edge.
 template<class T> inline void packTwelve(const uint8_t *src, uint8_t *dst) {
     constexpr unsigned step = sizeof(T) * 2;
-    auto pack = [](T v) -> uint64_t {
-        if constexpr (sizeof(T) == 8)
-            return ((v >> 6) & 0x3ffu) | ((v >> 12) & 0xffc00u) | ((v >> 18) & 0x3ff00000u);
-        else
-            return ((v << 2) & 0x3fcu) | ((v << 4) & 0xff000u) | ((v << 6) & 0x3fc00000u);
-    };
     T a, b, c;
     __builtin_memcpy(&a, src, sizeof a);
     __builtin_memcpy(&b, src + sizeof a, sizeof b);
     __builtin_memcpy(&c, src + 2 * sizeof a, sizeof c);
-    uint64_t first = pack(a) | (pack((a >> (3*step)) | (b << step)) << 32);
-    uint64_t second = pack((b >> (2*step)) | (c << (2*step))) | (pack(c >> step) << 32);
+    uint64_t first, second;
+    if constexpr (sizeof(T) == 8) {
+        // P010 samples start at bits 6,22,38,54 of each input.
+        // Place them directly at 0,10,20,32,42,52 of each output.
+        // This avoids rebuilding the two groups spanning input words.
+        constexpr uint64_t m = 1023;
+        first = ((a >> 6) & m) | ((a >> 12) & (m << 10)) | ((a >> 18) & (m << 20)) |
+                ((a >> 22) & (m << 32)) | ((b << 36) & (m << 42)) | ((b << 30) & (m << 52));
+        second = ((b >> 38) & m) | ((b >> 44) & (m << 10)) | ((c << 14) & (m << 20)) |
+                 ((c << 10) & (m << 32)) | ((c << 4) & (m << 42)) | ((c >> 2) & (m << 52));
+    } else {
+        auto pack = [](T v) -> uint64_t {
+            return ((v << 2) & 0x3fcu) | ((v << 4) & 0xff000u) | ((v << 6) & 0x3fc00000u);
+        };
+        first = pack(a) | (pack((a >> (3*step)) | (b << step)) << 32);
+        second = pack((b >> (2*step)) | (c << (2*step))) | (pack(c >> step) << 32);
+    }
     __builtin_memcpy(dst, &first, 8);
     __builtin_memcpy(dst + 8, &second, 8);
 }
