@@ -52,11 +52,30 @@ def decoder_list():
         if not data:
             raise RuntimeError('decoder list is not a property list')
         try:
-            return plistlib.loads(ct.string_at(address(data), length(data)))
+            entries = plistlib.loads(ct.string_at(address(data), length(data)))
         finally:
             release(data)
     finally:
         release(array)
+    # 26C5035r expands a hardware decoder into one entry per render ID.
+    # A successful global IORegistry key lookup alone is insufficient.
+    render = api(vt, 'VTCopyRenderIDArrayForIORegistryKey', ct.c_int32, ptr, ct.POINTER(ptr))
+    string = api(cf, 'CFStringCreateWithCString', ptr, ptr, ct.c_char_p, ct.c_uint32)
+    count = api(cf, 'CFArrayGetCount', ct.c_long, ptr)
+    renders = {}
+    for name in ('IOAVDHEVCDecodeCapabilities', 'IOAVDH264DecodeCapabilities'):
+        key = string(None, name.encode('ascii'), 0x08000100)
+        ids = ptr()
+        try:
+            if not key or render(key, ct.byref(ids)):
+                raise RuntimeError(f'render query failed for {name}')
+            renders[name] = count(ids) if ids else 0
+        finally:
+            if ids:
+                release(ids)
+            if key:
+                release(key)
+    return entries, renders
 
 
 def inspect(components, entries, present):
@@ -122,8 +141,12 @@ def main():
         return bool(raw.strip() and plistlib.loads(raw))
 
     signal.alarm(15)
-    entries = decoder_list()
+    entries, renders = decoder_list()
     report = inspect(components, entries, present)
+    report['render_device_counts'] = renders
+    for codec in ('avc', 'hevc'):
+        if not all(renders[key] for key in report[codec]['properties']):
+            report[codec]['avd_prerequisites_present'] = False
     report['pv_clients_by_reported_name'] = pv_clients()
     report['iris_provider'] = iris_provider()
     signal.alarm(0)

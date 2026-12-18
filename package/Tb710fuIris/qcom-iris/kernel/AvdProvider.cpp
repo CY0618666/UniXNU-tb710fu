@@ -9,6 +9,7 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -97,25 +98,34 @@ static int publishIrisAVD() {
         symbol->release();
         if (registered) return -3;
     }
-    auto *resources = IOService::getResourceService();
-    if (!resources) return -4;
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!module) return -5;
     iris_avd_class_init();
     if (OSMetaClass::postModLoad(module)) return -6;
-    auto *service = OSTypeAlloc(Tb710fuIrisAVD);
-    if (!service) return -7;
-    if (!service->init() || !service->attach(resources)) {
-        service->release();
-        return -8;
+    // VideoToolbox searches recursively from the MTLDevice's IOService.
+    // Keep both codec dictionaries on the decoder and do not change any
+    // properties of the accelerator itself.
+    auto *match = IOService::serviceMatching("AGXAccelerator");
+    auto *render = match ? IOService::waitForMatchingService(match, 1000000000ULL) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!render) return -4;
+    auto *prop = render->copyProperty("MetalPluginName");
+    const auto *plugin = OSDynamicCast(OSString, prop);
+    const bool native = plugin && plugin->isEqualTo("NativeAdrenoMetal");
+    OSSafeReleaseNULL(prop);
+    int result = -4;
+    if (native && !render->isInactive()) {
+        auto *service = OSTypeAlloc(Tb710fuIrisAVD);
+        if (!service) result = -7;
+        else if (!service->init() || !service->attach(render)) result = -8;
+        else if (!service->start(render)) {
+            service->detach(render);
+            result = -9;
+        } else result = 1;
+        OSSafeReleaseNULL(service);
     }
-    if (!service->start(resources)) {
-        service->detach(resources);
-        service->release();
-        return -9;
-    }
-    service->release();
-    return 1;
+    render->release();
+    return result;
 }
 
 extern "C" int iris_avd_attach(int request) {
