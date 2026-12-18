@@ -47,4 +47,29 @@ int main() {
     bad = packed;
     bad.uv.stride = 7;
     assert(!bad.fits(3,2));
+    for (unsigned depth = 1; depth <= 2; ++depth) {
+        uint8_t src[160], dst[120];
+        for (unsigned i = 0; i < sizeof src; ++i) src[i] = uint8_t(i*71 + 33);
+        for (unsigned width = 1; width <= 36; ++width) {
+            memset(dst, 0xcd, sizeof dst);
+            iris::Picture from{160, {1,79,1}, {81,79,1}, depth == 2};
+            iris::Picture to{120, {3,55,1}, {61,55,1}, false, true};
+            assert(iris::copyPicture(width, 1, from, src, to, dst));
+            for (unsigned plane = 0; plane < 2; ++plane) {
+                const unsigned n = plane ? (width + 1) & ~1u : width;
+                const auto *in = src + (plane ? 81 : 1);
+                const auto *output = dst + (plane ? 61 : 3);
+                for (unsigned x = 0; x < n; x += 3) {
+                    uint32_t actual, expected = 0;
+                    for (unsigned j = x; j < n && j < x + 3; ++j) {
+                        uint32_t v = depth == 1 ? in[j] << 2 : (in[2*j] | (in[2*j+1] << 8)) >> 6;
+                        expected |= v << (10 * (j-x));
+                    }
+                    memcpy(&actual, output + 4*(x/3), 4);
+                    assert(actual == expected);
+                }
+                assert(output[to.rowBytes(n)] == 0xcd);
+            }
+        }
+    }
 }

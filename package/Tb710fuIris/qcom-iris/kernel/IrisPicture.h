@@ -3,6 +3,27 @@
 #include <stdint.h>
 
 namespace iris {
+// The VPU mapping is expensive to read component by component. Load
+// three groups of four samples, then store four packed words. Fixed
+// size copies keep unaligned rows safe and never cross the active edge.
+template<class T> inline void packTwelve(const uint8_t *src, uint8_t *dst) {
+    constexpr unsigned step = sizeof(T) * 2;
+    auto pack = [](T v) -> uint64_t {
+        if constexpr (sizeof(T) == 8)
+            return ((v >> 6) & 0x3ffu) | ((v >> 12) & 0xffc00u) | ((v >> 18) & 0x3ff00000u);
+        else
+            return ((v << 2) & 0x3fcu) | ((v << 4) & 0xff000u) | ((v << 6) & 0x3fc00000u);
+    };
+    T a, b, c;
+    __builtin_memcpy(&a, src, sizeof a);
+    __builtin_memcpy(&b, src + sizeof a, sizeof b);
+    __builtin_memcpy(&c, src + 2 * sizeof a, sizeof c);
+    uint64_t first = pack(a) | (pack((a >> (3*step)) | (b << step)) << 32);
+    uint64_t second = pack((b >> (2*step)) | (c << (2*step))) | (pack(c >> step) << 32);
+    __builtin_memcpy(dst, &first, 8);
+    __builtin_memcpy(dst + 8, &second, 8);
+}
+
 // Offsets are relative to one already mapped allocation. The caller owns
 // both mappings and synchronizes DMA before and after the copy.
 struct Plane {
@@ -55,6 +76,11 @@ inline bool copyPicture(uint32_t width, uint32_t height,
                     return (p[2*x] >> 6) | (uint32_t(p[2*x+1]) << 2);
                 };
                 uint64_t x = 0;
+                if (src.p010) {
+                    for (; x + 12 <= samples; x += 12, q += 16) packTwelve<uint64_t>(p + 2*x, q);
+                } else {
+                    for (; x + 12 <= samples; x += 12, q += 16) packTwelve<uint32_t>(p + x, q);
+                }
                 for (; x + 3 <= samples; x += 3, q += 4) {
                     uint32_t bits = component(x) | (component(x+1) << 10) | (component(x+2) << 20);
                     __builtin_memcpy(q, &bits, 4);
