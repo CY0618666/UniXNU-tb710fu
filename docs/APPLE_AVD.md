@@ -687,3 +687,35 @@ runs after cache isolation both reported 480 presented, 480 delivered,
 8 ms p95, and one gap over 25 ms each (27 and 26 ms, both near 2.4 s).
 Earlier default runs included a startup gap up to 163 ms. These results
 do not demonstrate a complete fix for scroll stalls or batch teardown.
+
+### PL230 VideoToolbox color conversion and PL227 radio integration
+
+Tablet build d6814b2 booted with UUID A762CBA2-7DCB-38E5-85FD-BB40FD7CEE18.
+The installed NativeMetal executable and Wi-Fi daemon matched their build
+hashes. Patch 0020 uses the declared half storage width when bitcasting
+promoted SSA values, including four half lanes packed into two words.
+The AIR cache revision changes and explicit FP16 uses a separate key.
+The default VTMTSComputeFunction path submitted compute work for
+Whiterose, the alpha ramp and iMac Blue. Their logs had no mismatched
+bitcast errors. The 72-picture test passed twice with matching digests.
+RGB digests differ from PL229, which had fallen back after compiler
+errors. There is no exact reference comparison for the large image.
+
+Run the HEIC test with `--check-alpha ramp.heic` on the PL228 fixture.
+It compares the premultiplied output with the generated ramp. Exit 3
+indicates errors over 4 RGB levels or 1 alpha level. These tolerances
+apply to this lossy fixture only. PL230 measured maxima of 3 and 1.
+Exit 1 still reports incomplete hardware coverage. Only two of the
+four pictures reached Iris. Profile 4 remains on software fallback.
+
+The first boot froze after Whiterose and before the alpha test had
+recorded output. No new panic report identified the cause. After a
+manual restart the alpha test completed at login and on the desktop.
+H.264, Main and Main10 short pixel checks delivered all 60 pictures
+each. Six separate Safari scroll trials with native controls delivered
+2880 of 2880 coded pictures. The page reported 2870 presented pictures.
+All trials closed their single session with no new ioctl error. Animation
+interval p95 was 8 to 9 ms. The worst gap was 139 ms during startup,
+and a 38 ms gap remained at 3559 ms. The final trial measured 8 ms p95
+and 29 ms maximum. The freeze and intermittent stalls remain unresolved.
+See [Wi-Fi integration](WIFI_WCN7850.md) for the paired radio changes.

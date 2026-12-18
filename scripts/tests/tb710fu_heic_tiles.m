@@ -39,7 +39,7 @@ static struct Counters sample(void) {
     };
 }
 
-static int render(NSURL *url, unsigned expected) {
+static int render(NSURL *url, unsigned expected, bool ramp) {
     const struct Counters before = sample();
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!src) return 2;
@@ -65,6 +65,24 @@ static int render(NSURL *url, unsigned expected) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
     CGImageRelease(image);
     unsigned char *pixels = CGBitmapContextGetData(ctx);
+    unsigned max_rgb = 0, max_alpha = 0;
+    if (ramp) {
+        if (w != 512 || h != 512) {
+            CGContextRelease(ctx);
+            return 2;
+        }
+        // Compare premultiplied samples with writeRamp before clearing alpha.
+        for (size_t i = 0; i < w*h; ++i) {
+            unsigned stripe = (i % w) / 8;
+            double a = (stripe + 1) * 255.0 / 64;
+            double ref[] = {a * stripe / 64, a * 0.6, a * 0.8, a};
+            for (unsigned c = 0; c < 4; ++c) {
+                unsigned err = abs((int)pixels[4*i+c] - (int)(ref[c] + 0.5));
+                unsigned *maximum = c == 3 ? &max_alpha : &max_rgb;
+                if (*maximum < err) *maximum = err;
+            }
+        }
+    }
     unsigned char rgba[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(pixels, (CC_LONG)(4*w*h), rgba);
     unsigned long long sum = 0;
@@ -84,6 +102,7 @@ static int render(NSURL *url, unsigned expected) {
     const unsigned io = after.mediaErrors - before.mediaErrors;
     const bool ok = creates && input == expected && delivered == expected &&
                     !errors && !io && !after.fault;
+    if (ramp) fprintf(stderr, "ramp max_rgb=%u max_alpha=%u\n", max_rgb, max_alpha);
     printf("{\"width\":%zu,\"height\":%zu,\"rgb_sum\":%llu,\"rgbx_sha256\":\"", w, h, sum);
     for (unsigned i = 0; i < sizeof digest; ++i) printf("%02x", digest[i]);
     printf("\",\"rgba_sha256\":\"");
@@ -91,6 +110,8 @@ static int render(NSURL *url, unsigned expected) {
     printf("\",\"creates\":%u,\"in\":%u,\"delivered\":%u,\"expected\":%u,"
            "\"err\":%u,\"ioc_err\":%u,\"fault\":%u,\"hardware_passed\":%s}\n",
            creates, input, delivered, expected, errors, io, after.fault, ok ? "true" : "false");
+    // Preserve the hardware failure exit code even for correct fallback output.
+    if (ramp && (max_rgb > 4 || max_alpha > 1)) return 3;
     return ok ? 0 : 1;
 }
 
@@ -129,14 +150,16 @@ static int writeRamp(NSURL *url) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], "--check-alpha"))
+            return render([NSURL fileURLWithPath:@(argv[2])], 4, true);
         if (argc != 3) {
-            fprintf(stderr, "usage: %s local.heic expected_hardware_pictures | --make-alpha new.heic\n", argv[0]);
+            fprintf(stderr, "usage: %s local.heic expected_hardware_pictures | --make-alpha new.heic | --check-alpha ramp.heic\n", argv[0]);
             return 2;
         }
         if (!strcmp(argv[1], "--make-alpha")) return writeRamp([NSURL fileURLWithPath:@(argv[2])]);
         char *end;
         unsigned long count = strtoul(argv[2], &end, 10);
         if (*end || !count || count > 65536) return 2;
-        return render([NSURL fileURLWithPath:@(argv[1])], (unsigned)count);
+        return render([NSURL fileURLWithPath:@(argv[1])], (unsigned)count, false);
     }
 }
