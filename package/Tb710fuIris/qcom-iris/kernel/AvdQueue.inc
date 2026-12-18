@@ -266,7 +266,9 @@ static void startCopies(Queue *q) {
     for (auto &job : q->copies) {
         job.owner = q;
         thread_t thread;
-        if (kernel_thread_start(copyWorker, &job, &thread) != KERN_SUCCESS) break;
+        // Large frame copies compete with compositing during scroll. Let
+        // interactive work preempt them without lowering event delivery.
+        if (iris_start_copy_thread(copyWorker, &job, &thread) != KERN_SUCCESS) break;
         ++q->copiers;
         thread_deallocate(thread);
     }

@@ -241,6 +241,9 @@ int kernel_thread_start(void (*fn)(void *, int), void *p, thread_t *t) {
     }
     return 0;
 }
+int iris_start_copy_thread(void (*fn)(void *, int), void *p, thread_t *t) {
+    return kernel_thread_start(fn, p, t);
+}
 void thread_deallocate(int) {}
 void thread_terminate(int) {}
 int current_thread() { return 1; }

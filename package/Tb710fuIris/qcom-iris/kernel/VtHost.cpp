@@ -46,6 +46,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
+extern "C" kern_return_t iris_start_copy_thread(thread_continue_t, void *, thread_t *);
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
