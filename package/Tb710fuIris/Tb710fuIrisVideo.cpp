@@ -35,6 +35,7 @@ int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 int vt_paravirt_attach(void) __attribute__((weak_import));
+int iris_avd_report(char *, size_t) __attribute__((weak_import));
 
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
@@ -869,6 +870,10 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
             tb710fu_video_last_log,
             v.core.version[0] ? v.core.version : tb710fu_video_text);
         if (m > 0 && static_cast<size_t>(m) < size - used) n += m;
+    }
+    if (iris_avd_report && size - unsigned(n) >= 192) {
+        const int m = iris_avd_report(dst + n, size - unsigned(n));
+        if (m > 0 && unsigned(m) < size - unsigned(n)) n += m;
     }
     return static_cast<unsigned>(n);
 }

@@ -59,7 +59,10 @@ struct Connection {
             IOLockUnlock(s.lock);
             IOLockLock(c->gate);
         }
-        if (c->stage == Stage::Failed) failPending(c->queue);
+        if (c->stage == Stage::Failed) {
+            activity.fail(uint32_t(Method::Submit), kIOReturnIOError);
+            failPending(c->queue);
+        }
         c->worker = false;
         IOLockWakeup(c->gate, &c->worker, false);
         IOLockUnlock(c->gate);
@@ -92,6 +95,7 @@ struct Connection {
         thread_deallocate(thread);
         worker = true;
         stage = Stage::Running;
+        activity.count(activity.creates);
         return kIOReturnSuccess;
     }
 
@@ -173,7 +177,10 @@ struct Connection {
                              {copy, frame.sampleBytes}))
             result = dest->submit(queue, in, coded);
         IOFree(copy, frame.sampleBytes);
-        if (!result) nextSequence = frame.sequence + 1;
+        if (!result) {
+            nextSequence = frame.sequence + 1;
+            activity.count(activity.accepted);
+        }
         if (!result || queue->failed) wake();
         return result;
     }
@@ -215,6 +222,7 @@ Connection *connectStream(task_t owner, const UserParserProfile &profile) {
     c->profile = profile;
     c->gate = IOLockAlloc();
     if (!c->gate) { delete c; return nullptr; }
+    activity.count(activity.clients);
     return c;
 }
 
@@ -232,6 +240,8 @@ IOReturn dispatch(Connection *c, IOExternalMethodArguments &a) {
     bzero(a.structureOutput, spec.outputBytes);
     IOLockLock(c->gate);
     const auto result = c->handle(method, a);
+    if (!result && method == Method::Map) activity.count(activity.maps);
+    if (result) activity.fail(a.selector, result);
     IOLockUnlock(c->gate);
     if (result) bzero(a.structureOutput, spec.outputBytes);
     return result;

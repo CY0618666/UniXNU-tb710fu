@@ -2806,6 +2806,21 @@ extern "C" {
 // Whether the board has a media decoder or encoder: the transport publishes Apple's driver only then.
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
+bool iris_avd_available(void) {
+    int order = 1;
+    PE_parse_boot_argn("vt-order", &order, sizeof order);
+    const unsigned device = decoderDevice();
+    return device != ~0u && iris_media_is_up(device) && order && hevcOffered() && ensureSessionTable();
+}
+
+int iris_avd_report(char *out, size_t cap) {
+    const auto &a = avd26::activity;
+    auto read = [](const uint32_t &value) { return __atomic_load_n(&value, __ATOMIC_RELAXED); };
+    return snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x\n",
+                    read(a.clients), read(a.creates), read(a.maps), read(a.accepted), read(a.delivered),
+                    read(a.failures), read(a.selector), read(a.error));
+}
+
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
     if (!ensureSessionTable()) return nullptr;
     if (!gSgLock) {

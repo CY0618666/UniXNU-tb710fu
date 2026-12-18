@@ -10,7 +10,7 @@ static void put(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof v); }
 
 static void check(Codec codec, unsigned w, unsigned h, unsigned profile, unsigned depth,
                   std::initializer_list<const char *> nals) {
-    const UserParserProfile abi{0x1a, 0, 1, 0, 0x100000};
+    const auto abi = irisParser;
     for (unsigned len : {1, 2, 4}) {
         uint8_t data[512] = {}, create[464] = {};
         unsigned count = 0;
@@ -35,6 +35,7 @@ static void check(Codec codec, unsigned w, unsigned h, unsigned profile, unsigne
         assert(configuration(request, {data, count}, cfg));
         assert(Stream::negotiate(abi, request, cfg, s));
         assert(s.width == w && s.height == h && s.profileId == profile && s.depth == depth);
+        assert(s.level == (codec == Codec::AVC ? 40 : depth == 10 ? 150 : 120));
         for (unsigned n = 0; n < count; ++n) {
             cfg.parameters.size = n;
             assert(!Stream::negotiate(abi, request, cfg, s));
@@ -55,6 +56,16 @@ static void check(Codec codec, unsigned w, unsigned h, unsigned profile, unsigne
 }
 
 int main() {
+    assert(irisParser.valid());
+    for (const auto &cap : capabilities) {
+        assert(canDecode(cap.codec, cap.profile, 8, cap.level, 1920, 1080));
+        assert(!canDecode(cap.codec, cap.profile, 8, cap.level + 1, 1920, 1080));
+        assert(!canDecode(cap.codec, cap.profile, 12, cap.level, 1920, 1080));
+    }
+    assert(!canDecode(Codec::HEVC, 1, 10, 120, 1920, 1080));
+    assert(!canDecode(Codec::AVC, 100, 8, 40, 3840, 2160));
+    assert(!canDecode(Codec::AVC, 110, 8, 40, 1920, 1080));
+    assert(!canDecode(Codec::HEVC, 2, 10, 150, 8192, 4320));
     // Only the parameter NALs from the three host-generated regression clips.
     check(Codec::AVC, 1920, 1080, 100, 8,
           {"67640028acd940780227e5c044000003000400000300f03c60c658", "68ef8fcb"});

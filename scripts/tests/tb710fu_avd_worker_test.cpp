@@ -308,7 +308,7 @@ void IOFree(void *p, unsigned) { free(p); }
 #include "AvdDispatch.inc"
 int main() {
     using namespace avd26;
-    UserParserProfile profile{0x1a, 0, 1, 0, 1048576};
+    UserParserProfile profile = irisParser;
     auto put = [](uint8_t *p, uint32_t v) { memcpy(p, &v, 4); };
     uint8_t lookup[0xc68] = {};
     put(lookup, 0x20000);
@@ -433,5 +433,8 @@ int main() {
         assert(!active && !clients && surface.refs == 1 && !surface.wired && releases == int(it + 1));
     }
     assert(failures == 100 && sends == 300);
+    assert(activity.clients == 600 && activity.creates == 500);
+    assert(activity.accepted == 400 && activity.delivered == 100);
+    assert(activity.maps == 400 * 3 + 193);
     printf("600 connections: %d async sends, %d port releases\n", sends, releases);
 }

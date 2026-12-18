@@ -11,7 +11,7 @@ static void put(uint8_t *p, uint32_t value) {
 }
 
 int main() {
-    Stream stream{{0x1a,0,1,0,1048576}, Codec::AVC, 128, 96, 100, 8};
+    Stream stream{irisParser, Codec::AVC, 128, 96, 100, 8, 40};
     uint8_t create[464] = {128,0,0,0,96};
     create[0x15c] = 1;
     create[0x11c] = 6;

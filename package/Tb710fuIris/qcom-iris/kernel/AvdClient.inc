@@ -14,12 +14,14 @@ bool Tb710fuIrisAVDClient::initWithTask(task_t task, void *token, UInt32 type, O
     return true;
 }
 
-bool Tb710fuIrisAVDClient::bind(const avd26::UserParserProfile &profile) {
-    if (!lifetime) return false;
+bool Tb710fuIrisAVDClient::start(IOService *provider) {
+    const auto *device = OSDynamicCast(Tb710fuIrisAVD, provider);
+    if (!lifetime || !device || !iris_avd_available() || !IOUserClient::start(provider)) return false;
     IOLockLock(lifetime);
     const bool ok = !closing && !connection &&
-                    (connection = avd26::connectStream(owner, profile)) != nullptr;
+                    (connection = avd26::connectStream(owner, device->parser())) != nullptr;
     IOLockUnlock(lifetime);
+    if (!ok) IOUserClient::stop(provider);
     return ok;
 }
 

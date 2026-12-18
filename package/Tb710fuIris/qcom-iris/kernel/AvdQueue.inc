@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in VtHost.cpp to share its device sink, table and V4L2 setup.
-// No instance is published. The connection owner supplies the profile.
+// The optional board provider supplies the profile on service open.
 namespace avd26 {
 
 // Access IOKit's protected static notification API without instantiating
@@ -184,6 +184,7 @@ static bool deliver(Queue *q, const ::Event &e) {
         return false;
     }
     releaseTarget(target);
+    activity.count(activity.delivered);
     return q->frames.retire(e.sec);
 }
 

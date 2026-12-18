@@ -94,6 +94,21 @@ def pv_clients():
     return counts
 
 
+def iris_provider():
+    raw = read('/usr/sbin/ioreg', '-a', '-l', '-r', '-c', 'Tb710fuIrisAVD', '-d', '1')
+    if not raw.strip():
+        return None
+    device, = plistlib.loads(raw)
+    report = {k: device.get(k) for k in ('IrisBackend', 'IrisParserABI', 'IOUserClientClass',
+                                        'AVCSupported', 'HEVCSupported')}
+    for key in ('IOAVDH264DecodeCapabilities', 'IOAVDHEVCDecodeCapabilities'):
+        caps = device.get(key, {})
+        details = caps.get('VTPerProfileDetails', {})
+        report[key] = {str(p): details.get(str(p), {}).get('VTMaxDecodeLevel')
+                       for p in caps.get('VTSupportedProfileArray', [])}
+    return report
+
+
 def main():
     signal.alarm(30)
     build = read('/usr/bin/sw_vers', '-buildVersion').decode().strip()
@@ -110,6 +125,7 @@ def main():
     entries = decoder_list()
     report = inspect(components, entries, present)
     report['pv_clients_by_reported_name'] = pv_clients()
+    report['iris_provider'] = iris_provider()
     signal.alarm(0)
     report['build'] = build
     print(json.dumps(report, indent=2))

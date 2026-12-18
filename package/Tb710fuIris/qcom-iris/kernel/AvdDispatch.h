@@ -3,24 +3,29 @@
 #include "AvdMapping.h"
 #include "AvdCreate.h"
 #include "AvdSequence.h"
+#include "AvdCapability.h"
 
 namespace avd26 {
+struct Activity {
+    uint32_t clients, creates, maps, accepted, delivered, failures, selector, error;
+    void count(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
+    void fail(uint32_t method, uint32_t status) {
+        __atomic_store_n(&selector, method, __ATOMIC_RELAXED);
+        __atomic_store_n(&error, status, __ATOMIC_RELAXED);
+        count(failures);
+    }
+};
+inline Activity activity{};
 // Only the provider selects the parser ABI. The sequence and visible
 // crop become known later, at Create, from a private parameter snapshot.
 struct Stream {
     UserParserProfile profile;
     Codec codec;
     uint32_t width, height;
-    uint8_t profileId, depth;
+    uint8_t profileId, depth, level;
 
     bool valid() const {
-        if (!profile.valid() || width < 96 || height < 96 ||
-            uint64_t(width) * height > 4096ull * 2176) return false;
-        if (codec == Codec::AVC)
-            return width <= 4096 && height <= 4096 && depth == 8 &&
-                   (profileId == 66 || profileId == 77 || profileId == 100);
-        return codec == Codec::HEVC && ((profileId == 1 && depth == 8) ||
-               (profileId == 2 && (depth == 8 || depth == 10)));
+        return profile.valid() && canDecode(codec, profileId, depth, level, width, height);
     }
 
     bool matches(Bytes in) const {
@@ -34,7 +39,7 @@ struct Stream {
         const auto codec = Codec(word(in.data + 0x15c));
         Sequence seq{};
         if (!Sequence::parse(codec, cfg, seq)) return false;
-        const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth};
+        const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth, seq.level};
         if (!stream.matches(in)) return false;
         out = stream;
         return true;
@@ -77,7 +82,7 @@ class Tb710fuIrisAVDClient : public IOUserClient {
     void shutdownConnection();
 public:
     bool initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) override;
-    bool bind(const avd26::UserParserProfile &profile);
+    bool start(IOService *provider) override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override;
     IOReturn clientClose() override;

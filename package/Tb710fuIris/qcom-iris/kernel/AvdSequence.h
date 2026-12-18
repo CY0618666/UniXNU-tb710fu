@@ -52,7 +52,7 @@ public:
 
 struct Sequence {
     uint32_t width = 0, height = 0;
-    uint8_t profile = 0, depth = 0;
+    uint8_t profile = 0, depth = 0, level = 0;
 
     bool crop(SequenceBits &r, uint32_t w, uint32_t h) {
         if (!w || !h || w > 8192 || h > 8192 || ((w | h) & 1)) return false;
@@ -72,7 +72,8 @@ struct Sequence {
     bool avc(SequenceBits &r) {
         profile = uint8_t(r.read(8));
         depth = 8;
-        r.read(16); // constraint flags and level
+        r.read(8); // constraint flags
+        level = uint8_t(r.read(8));
         if (r.ue() > 31) return false;
         if (profile == 100) {
             if (r.ue() != 1 || r.ue() || r.ue() || r.read(1) || r.read(1)) return false;
@@ -107,7 +108,8 @@ struct Sequence {
         r.read(32);
         const auto source = r.read(2);
         if (source == 1) return false; // interlaced only
-        r.read(30); r.read(16); r.read(8);
+        r.read(30); r.read(16);
+        level = uint8_t(r.read(8));
         uint32_t flags[6] = {};
         for (unsigned i = 0; i < layers; ++i) flags[i] = r.read(2);
         if (layers) r.read(2 * (8 - layers));
