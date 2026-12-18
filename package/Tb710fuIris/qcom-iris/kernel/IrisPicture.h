@@ -3,6 +3,24 @@
 #include <stdint.h>
 
 namespace iris {
+// XNU memcpy can finish with a paired store relative to the end of
+// the range. Device mappings fault on an unaligned tail (e.g. 886 bytes).
+// Only hand it whole aligned blocks. Volatile keeps the compiler from
+// widening residual byte accesses or turning them back into memcpy.
+inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
+    if (!((uintptr_t(dst) | uintptr_t(src)) & 15)) {
+        const uint64_t bulk = bytes & ~uint64_t(63);
+        if (bulk) __builtin_memcpy(dst, src, bulk);
+        dst += bulk;
+        src += bulk;
+        bytes -= bulk;
+    }
+    volatile uint8_t *out = dst;
+    const volatile uint8_t *in = src;
+    for (uint64_t i = 0; i < bytes; ++i) out[i] = in[i];
+}
+
+
 // The VPU mapping is expensive to read component by component. Load
 // three groups of four samples, then store four packed words. Fixed
 // size copies keep unaligned rows safe and never cross the active edge.
@@ -79,7 +97,7 @@ inline bool copyPicture(uint32_t width, uint32_t height,
     auto copy = [&](Plane a, Plane b, uint64_t samples, uint64_t rows) {
         const uint64_t active = samples * (src.p010 ? 2u : 1u);
         if (!dst.packed10 && src.p010 == dst.p010 && a.stride == active && b.stride == active) {
-            __builtin_memcpy(out + b.offset, in + a.offset, rows * active);
+            copyLinear(out + b.offset, in + a.offset, rows * active);
             return;
         }
         for (uint64_t row = 0; row < rows; ++row) {
@@ -108,7 +126,7 @@ inline bool copyPicture(uint32_t width, uint32_t height,
                     __builtin_memcpy(q, &bits, 4);
                 }
             } else if (src.p010 == dst.p010) {
-                __builtin_memcpy(q, p, active);
+                copyLinear(q, p, active);
             } else if (src.p010) {
                 for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];
             } else {

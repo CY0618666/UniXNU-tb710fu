@@ -4,6 +4,28 @@
 #include <cstring>
 
 int main() {
+    // Safari Today preview: 886 active bytes, stride 896, 664 visible rows.
+    {
+        constexpr unsigned pitch = 896, h = 664, size = pitch * (h + h/2);
+        alignas(64) static uint8_t src[size + 32], dst[size + 32];
+        for (unsigned i = 0; i < sizeof src; ++i) src[i] = uint8_t(i * 37);
+        const iris::Picture frame{size, {0,pitch,h}, {pitch*h,pitch,h/2}, false};
+        memset(dst, 0xcd, sizeof dst);
+        assert(iris::copyPicture(886,h,frame,src,frame,dst));
+        for (unsigned r = 0; r < h + h/2; ++r) {
+            assert(!memcmp(src + r*pitch,dst + r*pitch,886));
+            for (unsigned x = 886; x < pitch; ++x) assert(dst[r*pitch+x] == 0xcd);
+        }
+        for (unsigned offset = 0; offset < 16; ++offset) {
+            for (unsigned n = 1; n <= 896; ++n) {
+                memset(dst, 0xcd, 928);
+                iris::copyLinear(dst + 16 + offset, src + offset, n);
+                assert(!memcmp(dst + 16 + offset, src + offset, n));
+                assert(dst[15 + offset] == 0xcd && dst[16 + offset + n] == 0xcd);
+            }
+        }
+    }
+
     uint8_t input[32], out[64], back[32];
     for (unsigned i = 0; i < sizeof input; ++i) input[i] = i;
     memset(out, 0xcc, sizeof out);
