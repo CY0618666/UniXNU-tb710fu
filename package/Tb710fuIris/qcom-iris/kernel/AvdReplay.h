@@ -69,6 +69,9 @@ inline bool lookupLayout(Bytes lookup, uint32_t ownedId, uint32_t width,
         return uint64_t(word(lookup.data + offset)) |
                (uint64_t(word(lookup.data + offset + 4)) << 32);
     };
+    // Only clear, linear IOSurfaces. Both compression records and the
+    // 64-bit protection options come from the owner's lock result.
+    if (read(0x80) || lookup.data[0x88 + 0x6c] || lookup.data[0x120 + 0x6c]) return false;
     const auto format = word(lookup.data + 0x48);
     const bool wide = format == 0x78343230 || format == 0x78663230; // x420, xf20
     if (!wide && format != 0x34323076 && format != 0x34323066) return false; // 420v, 420f

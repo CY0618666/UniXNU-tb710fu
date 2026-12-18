@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host-only doubles for IOKit, the media sink and the notification port.
+// Exercise the production queue, bindings and dispatcher on a real thread.
+// All user addresses below belong to fixed local fixtures.
+#include "AvdFrames.h"
+#include "AvdCreate.h"
+#include "AvdDispatch.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <cstdlib>
+using namespace std;
+using io_user_reference_t = uint64_t;
+using OSAsyncReference64 = uint64_t[8];
+using IOReturn = int;
+enum {
+    kIOReturnSuccess,
+    kIOReturnUnsupported,
+    kIOReturnNoMemory,
+    kIOReturnBadArgument,
+    kIOReturnNotReady,
+    kIOReturnBusy,
+    kIOReturnNoSpace,
+    kIOReturnIOError,
+    kIOUserNotifyOptionCanDrop,
+    kIOMemoryIncoherentIOFlush,
+    kernel_task,
+    kIOMapAnywhere,
+    TypeOutputMplane,
+    TypeCaptureMplane,
+    IocStreamon,
+    MediaEvtEvent,
+    EventSourceChange,
+    EventEos,
+    MediaEvtDqbuf,
+    BufFlagLast = 64,
+    BufFlagError = 128,
+    DecCmdStop,
+    OutputBuffers = 4
+};
+struct IOExternalMethodArguments {
+    uint32_t selector = 8;
+    uint64_t asyncWakePort = 77;
+    uint64_t refs[8] = {77};
+    uint64_t *asyncReference = refs;
+    uint32_t asyncReferenceCount = 8, scalarInputCount = 0, scalarOutputCount = 0;
+    uint8_t in[16] = {1}, out[4] = {};
+    void *structureInputDescriptor = nullptr, *structureOutputDescriptor = nullptr;
+    void *structureInput = in, *structureOutput = out;
+    uint32_t structureInputSize = 16, structureOutputSize = 4;
+};
+int failures = 0;
+int sends = 0, releases = 0, flushes = 0, sendErr = 0;
+uint64_t lastSeq;
+int clients = 0;
+struct IOUserClient {
+    bool closed = false;
+    void clientClose() {
+        assert(!closed);
+        closed = true;
+    }
+    void release() {
+        assert(closed && clients > 0);
+        --clients;
+        delete this;
+    }
+    static void setAsyncReference64(uint64_t *r, uint64_t port, uint64_t cb, uint64_t ctx) {
+        assert(port == 77);
+        r[1] = cb;
+        r[2] = ctx;
+    }
+    static int sendAsyncResult64WithOptions(uint64_t *r, int result, uint64_t *a, int n, int flags) {
+        assert(r[0] == 77 && r[1] == 1 && r[2] == 3 && !result && n == 6 && flags == kIOUserNotifyOptionCanDrop &&
+               (a[2] || flushes >= 2));
+        assert(!a[0] && a[3] == (a[1] & 15) && (!a[2] || a[2] == 315) && !a[4] && !a[5]);
+        if (a[2])
+            ++failures;
+        lastSeq = a[1];
+        ++sends;
+        flushes = 0;
+        return sendErr;
+    }
+    static int releaseAsyncReference64(uint64_t *r) {
+        assert(*r == 77);
+        ++releases;
+        return 0;
+    }
+};
+struct IOMemoryDescriptor;
+IOMemoryDescriptor *expected = nullptr;
+uint8_t *lookupReply = nullptr;
+struct IOMemoryDescriptor {
+    static IOMemoryDescriptor *withAddressRange(uint64_t address, uint64_t size, int, int owner) {
+        assert(owner == 21 && address == 0x20000 && size == expected->getLength());
+        expected->retain();
+        return expected;
+    }
+    vector<uint8_t> data;
+    int refs = 1;
+    bool wired = false;
+    uint64_t getLength() { return data.size(); }
+    int prepare() {
+        assert(!wired);
+        wired = true;
+        return 0;
+    }
+    int complete() {
+        assert(wired);
+        wired = false;
+        return 0;
+    }
+    int performOperation(int op, int offset, uint64_t len) {
+        assert(op == kIOMemoryIncoherentIOFlush && !offset && len == data.size());
+        ++flushes;
+        return 0;
+    }
+    void retain() { ++refs; }
+    void release() { assert(--refs > 0); }
+    auto createMappingInTask(int, int, int) {
+        assert(wired);
+        retain();
+        return this;
+    }
+    uintptr_t getVirtualAddress() { return (uintptr_t)data.data(); }
+};
+#define OSSafeReleaseNULL(m)                                                                                         \
+    do {                                                                                                             \
+        if (m)                                                                                                       \
+            (m)->release();                                                                                          \
+        (m) = nullptr;                                                                                               \
+    } while (0)
+using task_t = int;
+using IOOptionBits = unsigned;
+constexpr int kIODirectionInOut = 3, kIOMemoryKernelUserShared = 32;
+int current_task() { return 21; }
+using IOMemoryMap = IOMemoryDescriptor;
+int active = 0, allocLimit = 4;
+struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
+    void *getBytesNoCopy() { return data.data(); }
+    void release() {
+        assert(refs == 1);
+        --active;
+        delete this;
+    }
+    static IOBufferMemoryDescriptor *inTaskWithOptions(int task, unsigned opt, unsigned bytes, int align) {
+        assert(task == kernel_task && opt == 35 && !(bytes % align));
+        if (active == allocLimit)
+            return nullptr;
+        auto *p = new IOBufferMemoryDescriptor();
+        p->data.resize(bytes, 0xee);
+        p->wired = true;
+        ++active;
+        return p;
+    }
+};
+struct Mapped {
+    bool queued = false;
+    uint64_t length;
+    uint8_t *bytes;
+    IOMemoryDescriptor buffer0, *buffer = &buffer0;
+    void alloc(unsigned n) {
+        length = n;
+        buffer->data.resize(n);
+        bytes = buffer->data.data();
+    }
+};
+struct V4l2Buffer {
+    int type, index;
+    int64_t sec;
+    struct {
+        unsigned bytesused;
+    } plane;
+};
+struct Event {
+    unsigned kind, type, index = 0, bytesused = 0, flags = 0;
+    int64_t sec = 0;
+};
+#include <condition_variable>
+#include <thread>
+#include <chrono>
+struct IOLock {
+    mutex lock;
+    condition_variable wake;
+};
+struct Session {
+    uint32_t width, height, nalLength, parameterSetsSize, device, v4l2, captureCount = 0, captureStride,
+                                                                        captureHeight;
+    bool open = false, decodeOrder = false, outputStreaming = false, captureStreaming = false, captureP010 = false,
+         eventOverflow = false;
+    unsigned eventHead = 0, eventTail = 0;
+    Event events[64];
+    Mapped output[4], capture[2];
+    uint8_t parameterSets[4096];
+    IOLock *lock = nullptr;
+    void push(Event e) { events[eventHead++ % 64] = e; }
+};
+
+IOLock *IOLockAlloc() { return new IOLock(); }
+void IOLockFree(IOLock *p) { delete p; }
+void IOLockLock(IOLock *p) { p->lock.lock(); }
+void IOLockUnlock(IOLock *p) { p->lock.unlock(); }
+void IOLockSleepDeadline(IOLock *p, void *, uint64_t ms, int) {
+    unique_lock<mutex> g(p->lock, adopt_lock);
+    p->wake.wait_for(g, chrono::milliseconds(ms));
+    g.release();
+}
+void IOLockSleep(IOLock *p, void *, int) {
+    unique_lock<mutex> g(p->lock, adopt_lock);
+    p->wake.wait(g);
+    g.release();
+}
+void IOLockWakeup(IOLock *p, void *, bool) { p->wake.notify_all(); }
+void clock_interval_to_deadline(unsigned ms, int, uint64_t *t) { *t = ms; }
+enum { KERN_SUCCESS, THREAD_UNINT, kMillisecondScale, kIOReturnNotPermitted = 40, kIOReturnNoResources };
+using thread_t = int;
+using wait_result_t = int;
+thread worker;
+bool failStart = false;
+int kernel_thread_start(void (*fn)(void *, int), void *p, thread_t *t) {
+    if (failStart)
+        return -1;
+    *t = 1;
+    worker = thread(fn, p, 0);
+    return 0;
+}
+void thread_deallocate(int) {}
+void thread_terminate(int) {}
+int current_thread() { return 1; }
+void *IOMalloc(unsigned n) { return malloc(n); }
+int copyin(uint64_t a, void *dst, unsigned n) {
+    if (a < 0x10000)
+        return -1;
+    memcpy(dst, (void *)a, n);
+    return 0;
+}
+void closeDevice(Session *s) { s->open = false; }
+bool ensureSessionTable() { return true; }
+unsigned decoderDevice() { return 0; }
+int iris_media_open(unsigned d, uint32_t *i) {
+    *i = 1;
+    return d;
+}
+auto cc(const char *v) { return v[0]; }
+bool registerSession(Session *s) { return s->open; }
+bool decodableSize(Session *s, int) { return s->width >= 96 && s->height >= 96; }
+int prepareDecoderOutput(Session *s, int) {
+    for (auto &b : s->output)
+        b.alloc(4096);
+    s->decodeOrder = true;
+    return 0;
+}
+int ioctl(Session *s, int op, void *, unsigned, int) {
+    assert(s->decodeOrder && op == IocStreamon);
+    return 0;
+}
+V4l2Buffer submitted{};
+int queueBuffer(Session *s, V4l2Buffer b, Mapped &m) {
+    assert(!m.queued && s->outputStreaming && b.plane.bytesused <= m.length);
+    submitted = b;
+    return 0;
+}
+bool setUpCapture(Session *s, bool direct) {
+    assert(!direct);
+    s->captureCount = 2;
+    s->captureStride = s->width;
+    s->captureHeight = s->height;
+    for (auto &c : s->capture) {
+        c.alloc(s->width * s->height * 3 / 2);
+        c.queued = true;
+    }
+    s->captureStreaming = true;
+    return true;
+}
+void requeueCapture(Session *s, unsigned i) {
+    assert(!s->capture[i].queued);
+    s->capture[i].queued = true;
+}
+int decoderCommand(Session *s, int cmd) {
+    assert(s->captureStreaming);
+    IOLockLock(s->lock);
+    s->push({MediaEvtDqbuf, TypeCaptureMplane, 0, 0, BufFlagLast, 0});
+    s->push({MediaEvtEvent, EventEos});
+    IOLockUnlock(s->lock);
+    return (!s->outputStreaming || cmd != DecCmdStop);
+}
+
+#include "AvdQueue.h"
+uint64_t now = 1;
+uint64_t mach_absolute_time() { return now; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+#include "AvdQueue.inc"
+constexpr unsigned LockResultBytes = 0xc68, SurfaceLookup = 4;
+IOUserClient *openSurfaceClient(int owner) {
+    assert(owner == 21);
+    ++clients;
+    return new IOUserClient();
+}
+int surfaceMethod(IOUserClient *c, unsigned selector, const uint64_t *id, int count, void *, int, void *data,
+                  unsigned size) {
+    assert(!c->closed && selector == 4 && count == 1 && *id == lookupReply[0x18] && size == LockResultBytes);
+    memcpy(data, lookupReply, size);
+    return 0;
+}
+void *IOMallocZero(unsigned n) { return calloc(1, n); }
+void IOFree(void *p, unsigned) { free(p); }
+#include "AvdSurface.inc"
+#include "AvdDispatch.inc"
+int main() {
+    using namespace avd26;
+    Stream stream{{13, 0, 1, 0, 1048576}, Codec::AVC, 128, 96, 100, 8};
+    auto put = [](uint8_t *p, uint32_t v) { memcpy(p, &v, 4); };
+    uint8_t lookup[0xc68] = {};
+    put(lookup, 0x20000);
+    put(lookup + 0x18, 7);
+    put(lookup + 0x20, 18432);
+    put(lookup + 0x48, 0x34323076);
+    put(lookup + 0x58, 2);
+    put(lookup + 0x88, 128);
+    put(lookup + 0x90, 96);
+    put(lookup + 0xa8, 128);
+    put(lookup + 0xb0, 12288);
+    put(lookup + 0x120, 64);
+    put(lookup + 0x128, 48);
+    put(lookup + 0x138, 12288);
+    put(lookup + 0x140, 128);
+    put(lookup + 0x148, 6144);
+    lookupReply = lookup;
+    IOMemoryDescriptor surface;
+    surface.data.resize(18432);
+    expected = &surface;
+    assert(!connectStream(22, stream));
+    // Exercise thread start failure, empty EOS, cancellation with a pending
+    // surface, port failure, normal completion and terminal CAPTURE failure.
+    for (unsigned it = 0; it < 600; ++it) {
+        auto *c = connectStream(21, stream);
+        assert(c);
+        IOExternalMethodArguments a;
+        a.in[8] = 3;
+        uint8_t out[3528] = {}, zero[4] = {};
+        auto call = [&](Method m, uint8_t *in) {
+            IOExternalMethodArguments b;
+            b.selector = uint32_t(m);
+            b.structureInput = in;
+            b.structureInputSize = shape(m).inputBytes;
+            b.structureOutput = out;
+            b.structureOutputSize = shape(m).outputBytes;
+            b.asyncReferenceCount = 0;
+            b.asyncWakePort = 0;
+            return dispatch(c, b);
+        };
+        assert(!call(Method::DeviceType, zero) && word(out) == 13);
+        assert(call(Method::CryptSession, zero) == kIOReturnUnsupported);
+        a.structureInputDescriptor = &a;
+        assert(dispatch(c, a) == kIOReturnBadArgument);
+        a.structureInputDescriptor = nullptr;
+        assert(!dispatch(c, a) && dispatch(c, a) == kIOReturnNotReady);
+        uint8_t params[5] = {0, 0, 0, 1, 0x67}, sample[5] = {0, 0, 0, 1, 0x65};
+        uint8_t req[464] = {128, 0, 0, 0, 96, 0, 0, 0, 5, 0, 0, 4, 4};
+        req[0x11c] = 6;
+        req[0x15c] = 1;
+        uintptr_t ptr = (uintptr_t)params;
+        memcpy(req + 0x148, &ptr, 8);
+        failStart = it % 6 == 0;
+        auto result = call(Method::Create, req);
+        if (failStart)
+            assert(result == kIOReturnNoResources && !active && !wideWord(out + 16));
+        else {
+            assert(!result && active == 3);
+            if (it % 6 == 1)
+                assert(!call(Method::Destroy, zero));
+            else {
+                uint8_t map[48] = {7}, drop[184] = {}, cmd[2888] = {};
+                map[8] = map[40] = 1;
+                map[20] = 3;
+                assert(!call(Method::Map, map) && !call(Method::Map, map) && clients == 1);
+                memcpy(drop, out, 176);
+                put(map, UINT32_MAX);
+                map[20] = 5;
+                map[42] = 1;
+                ptr = (uintptr_t)sample;
+                memcpy(map + 24, &ptr, 8);
+                put(map + 32, 4096);
+                assert(!call(Method::Map, map));
+                memcpy(cmd + 16, out, 176);
+                put(cmd + 0x160, 5);
+                put(cmd + 0x128, 7);
+                put(cmd + 0x154, 7);
+                put(cmd + 0x12c, it);
+                assert(!call(Method::Submit, cmd));
+                assert(call(Method::Submit, cmd) == kIOReturnBadArgument);
+                assert(!call(Method::Unmap, drop) && call(Method::Unmap, drop) == kIOReturnBusy);
+                if (it % 6 != 2) {
+                    auto *s = &c->queue->session;
+                    IOLockLock(s->lock);
+                    sendErr = it % 6 == 3;
+                    s->push({MediaEvtEvent, EventSourceChange});
+                    s->push({MediaEvtDqbuf, TypeOutputMplane, 0});
+                    s->push({MediaEvtDqbuf, TypeCaptureMplane, 1, 18432, it % 6 == 5 ? 128u : 0u, submitted.sec});
+                    IOLockWakeup(s->lock, &s->events, false);
+                    IOLockUnlock(s->lock);
+                    auto ret = call(Method::Destroy, zero);
+                    assert(((sendErr || it % 6 == 5) ? ret != 0 : ret == 0) && lastSeq == it);
+                }
+            }
+        }
+        disconnectStream(c);
+        if (worker.joinable())
+            worker.join();
+        assert(!active && !clients && surface.refs == 1 && !surface.wired && releases == int(it + 1));
+    }
+    assert(failures == 100 && sends == 300);
+    printf("600 connections: %d async sends, %d port releases\n", sends, releases);
+}

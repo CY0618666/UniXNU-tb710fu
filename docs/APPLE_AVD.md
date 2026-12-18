@@ -1,8 +1,9 @@
-# PL210 AppleAVD interoperability notes
+# AppleAVD interoperability notes
 
-PL212 is an experimental kernel backend. The running kernel has not been
-updated. The AppleAVD service and user-client dispatcher are absent.
-The new queue and notification functions have no live caller yet.
+PL213 includes an experimental Iris queue, a board IOUserClient and a
+per-connection dispatcher. There is no service binding the client yet.
+The running tablet kernel has not been updated. Safari still uses software
+decode in the recorded macOS test.
 
 ## Evidence boundary
 
@@ -10,8 +11,8 @@ Static inspection of the AppleVideoDecoder bundle executable on macOS 27.3
 26C5035r, SHA-256
 `a1e6841a93ce1c79fc8603972cdf4ac532afc6109893faf66b7d811699108759`.
 The call sizes agree between arm64e and arm64e.x1. Locations below refer
-to arm64e. No successful AppleAVD driver exchange was captured. The PL212 section
-below supersedes earlier inferences with driver-side evidence.
+to arm64e. No successful AppleAVD driver exchange was captured. The PL212
+and PL213 sections supersede earlier inferences with driver-side evidence.
 
 * The selector sizes in AvdWire.h are input sizes and requested reply
   capacities. They do not specify the contents of successful replies.
@@ -20,7 +21,8 @@ below supersedes earlier inferences with driver-side evidence.
   Do not use it as the visible crop. The copy at 0x1184ac uses the low
   24 bits of word +8. The upper byte also appears at +12. The builder
   at 0x1dd8 includes paths for 1, 2 and 4 byte big-endian NAL lengths.
-  Only those paths are modeled. No address at +0x148 is dereferenced.
+  The offline parser takes a snapshot. The dispatcher uses a bounded
+  copyin from the owning task at +0x148 for these paths.
 * The 200-byte creation reply is consumed at 0x11b8cc and 0xe39a8.
   Word +0x40 feeds the decoder constructor, +0x44 feeds parameter 0x22,
   and the region +0x48 through +0xaf is retained by the client. The
@@ -43,8 +45,9 @@ Run from the repository root with a host C++17 compiler and assertions enabled.
 ```sh
 set -eu
 tmp=$(mktemp -d)
-for f in avd_create avd_frames avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
-    clang++ -std=c++17 -Wall -Wextra -Werror -Ipackage/Tb710fuIris/qcom-iris/kernel \
+for f in avd_worker avd_mapping avd_create avd_frames avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
+    clang++ -std=c++17 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -fno-sanitize-recover=all -Ipackage/Tb710fuIris/qcom-iris/kernel \
         "scripts/tests/tb710fu_${f}_test.cpp" -o "$tmp/$f"
     "$tmp/$f"
 done
@@ -63,11 +66,10 @@ Neither check exercised Safari or Iris hardware.
 
 ## Before a device build
 
-Verify the remaining profile fields and the plugin's selected codec path.
-Establish actual sample boundaries and output ownership, including planes,
-synchronization and lifetime. Implement queueing, error delivery, drain,
-cancellation and teardown with the receiver registered. Verify the mapping
-between reordered Iris output and the client's completion arguments.
+Verify the provider and the plugin's selected codec path. Check the model
+against real clear Create, Map, Submit, callback and Destroy exchanges.
+Validate sample boundaries, plane synchronization, failure handling
+and reordered output before making the client available.
 Only then test inline Safari playback with hardware counters, seek, end,
 tab close, scrolling and sleep/wake. Keep software fallback available.
 
@@ -174,8 +176,74 @@ synthetic IOKit, IOSurface, Iris events and notifications. The compressed
 bytes handed off matched host FFmpeg frame hashes for 360 frames after
 decoding. These checks cannot verify device coherency or actual callbacks.
 
-The required next integration work is a validated device/profile
-negotiation, map and unmap replies for the unprotected coded and output
-buffers, response-list retirement, asynchronous error semantics and
-a connection owner dispatching selectors and running the worker.
-Do not enable the service while those contracts are incomplete.
+## PL213 clear stream dispatch
+
+### Upstream comparison
+
+The [UniXNU video guide](https://unixnu.com/porting/video) uses
+VideoToolbox paravirtualization. The [Pad 7 results](https://github.com/Allenwdk/UniXNU-uke/blob/84197ad85a0c9a952d012ae9fafd451cd2c437e1/docs/SAFARI-VIDEO.md)
+show 399/399 and 243/243 Safari pictures on iPadOS 27.0.1. That device's
+[transport](https://github.com/Allenwdk/UniXNU-uke/blob/84197ad85a0c9a952d012ae9fafd451cd2c437e1/drivers/QcomIris/kernel/VtParavirt.cpp)
+uses the same service family as this board. Its GPU cache lifetime fix
+addresses a separate problem with video surfaces retained after use.
+The [sheng report](https://github.com/UniXNU/UniXNU/blob/e23dc729b35594723b09b7363708b0f14117c479/docs/devices/sheng.md)
+and [caihong report](https://github.com/breezeczz/UniXNU-caihong/blob/d6e55af82d1837190fa1b8ce22e22ba328f6c66d/README.md)
+do not establish Safari hardware decode on this macOS build.
+
+On TB710FU the existing VT capability check returns true for both codecs.
+The WebKit GPU process logged four denials opening the paravirtualization
+driver. An earlier VTDecoderXPCService sample shows VCPHEVC. The inline
+4K test presented 240 frames with no increase in Iris picture count.
+The plugin calls IOServiceMatching for AppleAVD at 0x117e2c, then
+IOServiceOpen at 0x117eec. No compatible provider is present. The new
+client does not register a service or modify sandbox policy.
+
+### 26C5035r observations and implementation choices
+
+* The nine 40-byte entries at AppleAVDUserClient::sMethods agree with
+  the byte counts in AvdWire.h. Selector 7 reports the same device type
+  as Create +0x40. Selector 8 registers eight async references. Dump
+  and CryptSession are unsupported. The dispatcher rejects scalar
+  arguments and out-of-line descriptors for these fixed-size messages.
+* AppleAVD::start uses a 64-bit AVCSupported number and a HEVCSupported
+  boolean. Neither is a device type. Create +0x11c is the parser mode
+  and +0x15c selects AVC or HEVC. Mode 6 and parameter 0x22 equal to
+  zero delimit the modeled path. Inspecting the 11 FIFO requirement
+  methods showed a 1 MiB normal entry and either 1 or 8 MiB maximum.
+  At 0x8d17a3c AVC and HEVC select the larger available pool when
+  (coded width times coded height) shifted right by 12 exceeds 2024.
+  See 0x8d54a58 and 0x8d5569c for the inputs and Create reply +0x38.
+* Direct maps require a task-owned lookup. Two linear planes supply
+  offsets, pitches, widths, heights and sizes at +0x34, +0x4c, +0x64,
+  +0x70 and +0x7c in the 176-byte reply. Format is at +0x94. Protected
+  and compressed layouts are rejected. The clear coded map model echoes
+  the owner's VA, matches the entire descriptor at Submit +0x10 and
+  snapshots only the used prefix. The coded VA echo, zeroed private
+  fields and absence of additional scratch maps need a real exchange.
+* The plugin fills release lists at 0xe4be4 and consumes them at
+  0x116ff4. Counts at slot +2/+3 cover up to 32 indices at +4/+0x24.
+  The ordinary success path leaves these lists alone. The queue retires
+  its own retained target after the copy and send. Duplicate maps reuse
+  a lookup. The last unmap is busy until the frame completes.
+* One worker drains the media ring under a connection lock. Disconnect
+  excludes external calls and joins the worker before freeing mappings.
+  Decoder queue acquisition failure at 0x8d57fb4 leads to status 0x13b
+  and processFrameDone. The plugin handles it at 0x116c90. Applying that
+  status to pending frames on terminal Iris queue failures is an
+  experimental translation. Stop first, notify in submission order and
+  never retry a failed port. Cancellation sends no further completions.
+
+### Validation boundary
+
+The cross compiler produced an arm64e VtHost object with the board
+patch series. Nine host tests passed under ASan and UBSan. The worker
+test uses simulated IOKit, media and Mach operations with real host
+threads. It checks 600 connections across six shutdown paths and
+balances 600 port releases. The separate FFmpeg comparison matched
+60 AVC, 60 HEVC and 240 HEVC Main10 frames through the updated bindings.
+
+The provider still needs an independently verified parser profile and
+visible crop before binding the client. No source established a device
+type for Iris. Additional map variants, parser skip statuses, profiling,
+real port delivery and Destroy statistics remain unverified. No tablet
+kernel build, prelink, flash or Safari hardware result for PL213.

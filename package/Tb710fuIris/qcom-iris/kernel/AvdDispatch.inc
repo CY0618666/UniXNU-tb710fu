@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included after AvdQueue.inc and AvdSurface.inc. The transport must
+// retain the task and exclude new/in-flight calls before disconnect.
+namespace avd26 {
+struct Connection {
+    task_t owner;
+    Stream stream;
+    Stage stage = Stage::Initial;
+    IOLock *gate = nullptr;
+    Receiver receiver;
+    Queue *queue = nullptr;
+    Binding bindings[48];
+    bool worker = false;
+    uint32_t nextSequence = 0;
+
+    void releaseResources() {
+        closeQueue(queue);
+        queue = nullptr;
+        for (auto &binding : bindings) binding.clear();
+    }
+
+    void wake() {
+        if (!worker) return;
+        auto &s = queue->session;
+        IOLockLock(s.lock);
+        IOLockWakeup(s.lock, &s.events, false);
+        IOLockUnlock(s.lock);
+    }
+
+    void join() {
+        wake();
+        while (worker) IOLockSleep(gate, &worker, THREAD_UNINT);
+    }
+
+    static void run(void *arg, wait_result_t) {
+        auto *c = static_cast<Connection *>(arg);
+        IOLockLock(c->gate);
+        while (c->stage == Stage::Running || c->stage == Stage::Draining) {
+            const auto step = pump(c->queue);
+            if (step == Step::Failed || step == Step::Drained) {
+                c->stage = step == Step::Failed ? Stage::Failed : Stage::Closed;
+                break;
+            }
+            if (step != Step::Idle) continue;
+            auto &s = c->queue->session;
+            IOLockLock(s.lock);
+            const bool timed = c->queue->progressAt != 0;
+            IOLockUnlock(c->gate);
+            if (s.eventTail == s.eventHead && !s.eventOverflow) {
+                if (timed) {
+                    uint64_t deadline;
+                    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+                    IOLockSleepDeadline(s.lock, &s.events, deadline, THREAD_UNINT);
+                } else {
+                    IOLockSleep(s.lock, &s.events, THREAD_UNINT);
+                }
+            }
+            IOLockUnlock(s.lock);
+            IOLockLock(c->gate);
+        }
+        if (c->stage == Stage::Failed) failPending(c->queue);
+        c->worker = false;
+        IOLockWakeup(c->gate, &c->worker, false);
+        IOLockUnlock(c->gate);
+        thread_terminate(current_thread());
+    }
+
+    IOReturn create(Bytes in, uint8_t *out) {
+        if (!stream.matches(in)) return kIOReturnUnsupported;
+        const auto length = word(in.data + 8) & 0xffffff;
+        const auto address = wideWord(in.data + 0x148);
+        if (!address || !length || length > sizeof(Session::parameterSets) ||
+            address > UINT64_MAX - length) return kIOReturnBadArgument;
+        auto *copy = static_cast<uint8_t *>(IOMalloc(length));
+        if (!copy) return kIOReturnNoMemory;
+        Configuration config{};
+        const bool valid = !copyin(address, copy, length) && configuration(in, {copy, length}, config);
+        if (valid) queue = openQueue(receiver, config, stream.height, stream.codec);
+        IOFree(copy, length);
+        if (!valid) return kIOReturnBadArgument;
+        if (!queue) return kIOReturnNotReady;
+        thread_t thread;
+        if (!prepareReply(queue, owner, in, stream.profile, out, shape(Method::Create).outputBytes) ||
+            kernel_thread_start(run, this, &thread) != KERN_SUCCESS) {
+            releaseResources();
+            stage = Stage::Failed;
+            return kIOReturnNoResources;
+        }
+        thread_deallocate(thread);
+        worker = true;
+        stage = Stage::Running;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn map(Bytes in, uint8_t *out) {
+        Binding *empty = nullptr;
+        for (auto &b : bindings) {
+            if (!b.map.refs) {
+                if (!empty) empty = &b;
+                continue;
+            }
+            if (word(in.data) != word(b.map.request)) continue;
+            if (word(in.data) == UINT32_MAX &&
+                wideWord(in.data + 24) != wideWord(b.map.request + 24)) continue;
+            if (!b.map.addRef(in)) return kIOReturnBusy;
+            memcpy(out, b.map.reply, sizeof b.map.reply);
+            return kIOReturnSuccess;
+        }
+        if (!empty) return kIOReturnNoSpace;
+        auto result = empty->install(queue, in);
+        if (!result) memcpy(out, empty->map.reply, sizeof empty->map.reply);
+        return result;
+    }
+
+    IOReturn unmap(Bytes in) {
+        for (auto &b : bindings) {
+            if (!b.map.refs || !echoesMap(in, b.map.descriptor())) continue;
+            if (!b.map.removeRef(in, queue->frames.busy(word(b.map.request)))) return kIOReturnBusy;
+            if (!b.map.refs) b.clear();
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
+    }
+
+    IOReturn submit(Bytes in) {
+        Submission frame{};
+        if (!submission(in, frame) || frame.status || !frame.sampleBytes ||
+            frame.sampleBytes > queue->session.output[0].length ||
+            (!queue->first && frame.sequence != nextSequence)) return kIOReturnBadArgument;
+        Mapping *source = nullptr;
+        Binding *dest = nullptr;
+        for (auto &b : bindings) {
+            if (!b.map.refs) continue;
+            if (b.map.covers(in, frame.sampleBytes)) source = &b.map;
+            if (b.memory && word(b.map.request) == frame.selected) dest = &b;
+        }
+        if (!source || !dest) return kIOReturnBadArgument;
+        auto *copy = static_cast<uint8_t *>(IOMalloc(frame.sampleBytes));
+        if (!copy) return kIOReturnNoMemory;
+        CodedBuffer coded;
+        IOReturn result = kIOReturnBadArgument;
+        if (!copyin(wideWord(source->request + 24), copy, frame.sampleBytes) &&
+            coded.bindPrefix({source->request, sizeof source->request}, source->descriptor(),
+                             {copy, frame.sampleBytes}))
+            result = dest->submit(queue, in, coded);
+        IOFree(copy, frame.sampleBytes);
+        if (!result) nextSequence = frame.sequence + 1;
+        if (!result || queue->failed) wake();
+        return result;
+    }
+
+    IOReturn handle(Method method, IOExternalMethodArguments &a) {
+        if (!permitted(stage, method)) return kIOReturnNotReady;
+        Bytes in{static_cast<const uint8_t *>(a.structureInput), a.structureInputSize};
+        auto *out = static_cast<uint8_t *>(a.structureOutput);
+        switch (method) {
+            case Method::DeviceType:
+                memcpy(out, &stream.profile.deviceType, 4);
+                return kIOReturnSuccess;
+            case Method::Receiver: {
+                const auto result = receiver.attach(a);
+                if (!result) stage = Stage::Registered;
+                return result;
+            }
+            case Method::Create: return create(in, out);
+            case Method::Map: return map(in, out);
+            case Method::Unmap: return unmap(in);
+            case Method::Submit: return submit(in);
+            case Method::Destroy:
+                if (word(in.data)) return kIOReturnBadArgument;
+                if (stage != Stage::Running) return kIOReturnBusy;
+                stage = drain(queue) ? Stage::Draining : Stage::Failed;
+                join();
+                releaseResources();
+                return stage == Stage::Closed ? kIOReturnSuccess : kIOReturnIOError;
+            default: return kIOReturnUnsupported;
+        }
+    }
+};
+
+Connection *connectStream(task_t owner, const Stream &stream) {
+    if (!owner || owner == kernel_task || owner != current_task() || !stream.valid()) return nullptr;
+    auto *c = new Connection();
+    if (!c) return nullptr;
+    c->owner = owner;
+    c->stream = stream;
+    c->gate = IOLockAlloc();
+    if (!c->gate) { delete c; return nullptr; }
+    return c;
+}
+
+IOReturn dispatch(Connection *c, IOExternalMethodArguments &a) {
+    if (!c || current_task() != c->owner) return kIOReturnNotPermitted;
+    const auto method = Method(a.selector);
+    const auto spec = shape(method);
+    if (!spec.inputBytes || method == Method::Dump || method == Method::CryptSession)
+        return kIOReturnUnsupported;
+    if (a.structureInputDescriptor || a.structureOutputDescriptor ||
+        !a.structureInput || a.structureInputSize != spec.inputBytes ||
+        !a.structureOutput || a.structureOutputSize != spec.outputBytes ||
+        a.scalarInputCount || a.scalarOutputCount || a.asyncReferenceCount != spec.asyncRefs ||
+        (!spec.asyncRefs && a.asyncWakePort)) return kIOReturnBadArgument;
+    bzero(a.structureOutput, spec.outputBytes);
+    IOLockLock(c->gate);
+    const auto result = c->handle(method, a);
+    IOLockUnlock(c->gate);
+    if (result) bzero(a.structureOutput, spec.outputBytes);
+    return result;
+}
+
+void disconnectStream(Connection *c) {
+    if (!c) return;
+    IOLockLock(c->gate);
+    c->stage = Stage::Closed;
+    c->join();
+    c->releaseResources();
+    IOLockUnlock(c->gate);
+    IOLockFree(c->gate);
+    delete c;
+}
+}

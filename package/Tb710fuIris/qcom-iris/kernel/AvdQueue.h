@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#ifdef KERNEL
 #include <IOKit/IOUserClient.h>
+#endif
 #include "AvdReplay.h"
 #include "AvdCreate.h"
 
 namespace avd26 {
-// Internal kernel API. No service registration or userspace dispatch.
+// Internal kernel API, called by the per-connection dispatcher.
 // One serialized owner calls pump on the decoder worker, never in the
 // device sink. Stop and join that worker before closing the queue.
 struct Queue;
@@ -28,10 +30,6 @@ Queue *openQueue(Receiver &receiver, const Configuration &config, uint32_t visib
 // user input. Failure requires closing this queue and discarding output.
 bool prepareReply(Queue *q, task_t owner, Bytes request, const UserParserProfile &profile,
                   uint8_t *out, unsigned size);
-// Submit from the owning task. The IOSurface client retains a reference
-// through the capture copy. Coded data is an independent snapshot.
-IOReturn queueSurface(Queue *q, Bytes command, const CodedBuffer &coded,
-                      const SurfaceRecord &surface);
 Step pump(Queue *q);
 bool drain(Queue *q);
 void closeQueue(Queue *q);

@@ -6,7 +6,7 @@
 // messages. No user pointers are followed. Not an IOService registration.
 namespace avd26 {
 enum class Method : uint32_t {
-    Create = 0, Destroy = 1, Submit = 2, Map = 3, Unmap = 4, Parameter = 6, Receiver = 8
+    Create = 0, Destroy = 1, Submit = 2, Map = 3, Unmap = 4, Dump = 5, CryptSession = 6, DeviceType = 7, Receiver = 8
 };
 
 struct Shape {
@@ -16,13 +16,15 @@ struct Shape {
 // Output is the capacity requested by this plugin, not bytes produced.
 inline Shape shape(Method method) {
     switch (method) {
-        case Method::Create:    return {464, 200, 0};
-        case Method::Destroy:   return {4, 3528, 0};
-        case Method::Submit:    return {2888, 4, 0};
-        case Method::Map:       return {48, 176, 0};
-        case Method::Unmap:     return {184, 4, 0};
-        case Method::Parameter: return {24, 4, 0};
-        case Method::Receiver:  return {16, 4, 8};
+        case Method::Create:      return {464, 200, 0};
+        case Method::Destroy:     return {4, 3528, 0};
+        case Method::Submit:      return {2888, 4, 0};
+        case Method::Map:         return {48, 176, 0};
+        case Method::Unmap:       return {184, 4, 0};
+        case Method::Dump:        return {4, 4, 0};
+        case Method::CryptSession: return {24, 4, 0};
+        case Method::DeviceType:  return {4, 4, 0};
+        case Method::Receiver:    return {16, 4, 8};
     }
     return {};
 }
@@ -146,6 +148,17 @@ public:
         if (word(request.data + 36) != 0 || !extent || extent > owned.size) return false;
         __builtin_memcpy(descriptor, reply.data, sizeof descriptor);
         snapshot = {owned.data, extent};
+        return true;
+    }
+
+    // One submit may use a prefix of a larger mapping. Never expose the
+    // unused suffix or require copying it from the owner.
+    bool bindPrefix(Bytes request, Bytes reply, Bytes owned) {
+        if (snapshot.data || !request.matches(Method::Map) || word(request.data) != UINT32_MAX ||
+            !reply.data || reply.size != sizeof descriptor || !owned.data || !owned.size ||
+            word(request.data + 36) || owned.size > word(request.data + 32)) return false;
+        __builtin_memcpy(descriptor, reply.data, sizeof descriptor);
+        snapshot = owned;
         return true;
     }
 

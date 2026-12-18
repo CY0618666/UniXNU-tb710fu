@@ -1,44 +1,53 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 namespace avd26 {
-// Only accept surfaces looked up in the owning task. No PID-based
-// lookup, imported port fallback or addresses from the AVD message.
-IOReturn queueSurface(Queue *q, Bytes command, const CodedBuffer &coded,
-                      const SurfaceRecord &surface) {
-    Submission frame{};
-    if (!q || q->failed || q->draining || !q->owner || current_task() != q->owner ||
-        !submission(command, frame) || frame.status || !surface.selectedBy(frame))
-        return kIOReturnBadArgument;
-    if (q->targets[frame.slot()].memory) return kIOReturnBusy;
+// One lookup per mapped surface. Keep the client's handle until the
+// final matching Unmap, but only prepare the memory for a capture copy.
+struct Binding {
+    Mapping map;
+    IOUserClient *client = nullptr;
+    uint8_t *lookup = nullptr;
+    IOMemoryDescriptor *memory = nullptr;
 
-    IOUserClient *client = openSurfaceClient(q->owner);
-    if (!client) return kIOReturnNotReady;
-    IOReturn result = kIOReturnNoMemory;
-    auto *data = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
-    if (data) {
-        const uint64_t id = surface.surfaceId;
-        result = surfaceMethod(client, SurfaceLookup, &id, 1, nullptr, 0, data, LockResultBytes);
-        if (result == kIOReturnSuccess) {
-            const Bytes lookup{data, LockResultBytes};
-            iris::Picture layout{};
-            const auto &s = q->session;
-            const uint64_t base = word(data) | uint64_t(word(data + 4)) << 32;
-            result = kIOReturnBadArgument;
-            if (lookupLayout(lookup, surface.surfaceId, s.width, s.height, layout) &&
-                base && layout.bytes <= UINT64_MAX - base) {
-                IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(
-                    base, layout.bytes, kIODirectionInOut, q->owner);
-                result = memory ? queueSample(q, command, coded, surface, lookup, memory) : kIOReturnNoMemory;
-                OSSafeReleaseNULL(memory);
-            }
+    void clear() {
+        OSSafeReleaseNULL(memory);
+        if (client) {
+            client->clientClose();
+            OSSafeReleaseNULL(client);
         }
-        IOFree(data, LockResultBytes);
+        if (lookup) {
+            IOFree(lookup, LockResultBytes);
+            lookup = nullptr;
+        }
+        map = {};
     }
-    if (result == kIOReturnSuccess) {
-        q->targets[frame.slot()].surfaceClient = client;
-    } else {
-        client->clientClose();
-        client->release();
+
+    IOReturn install(Queue *q, Bytes request) {
+        if (!q || current_task() != q->owner || map.refs || !request.matches(Method::Map))
+            return kIOReturnBadArgument;
+        if (!directSurface(request)) return map.coded(request) ? kIOReturnSuccess : kIOReturnUnsupported;
+        const uint64_t id = word(request.data);
+        client = openSurfaceClient(q->owner);
+        if (!client) return kIOReturnNotReady;
+        lookup = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
+        auto refuse = [this](IOReturn error) { clear(); return error; };
+        if (!lookup) return refuse(kIOReturnNoMemory);
+        auto result = surfaceMethod(client, SurfaceLookup, &id, 1, nullptr, 0, lookup, LockResultBytes);
+        if (result) return refuse(result);
+        const auto &s = q->session;
+        if (!map.surface(request, {lookup, LockResultBytes}, s.width, s.height))
+            return refuse(kIOReturnUnsupported);
+        const auto base = wideWord(lookup), length = wideWord(lookup + 0x20);
+        if (!base || length > UINT64_MAX - base) return refuse(kIOReturnBadArgument);
+        memory = IOMemoryDescriptor::withAddressRange(base, length, kIODirectionInOut, q->owner);
+        return memory ? kIOReturnSuccess : refuse(kIOReturnNoMemory);
     }
-    return result;
-}
+
+    IOReturn submit(Queue *q, Bytes command, const CodedBuffer &coded) {
+        SurfaceRecord surface;
+        if (!memory || !lookup || !map.refs ||
+            !surface.bind({map.request, sizeof map.request}, map.descriptor()))
+            return kIOReturnNotReady;
+        return queueSample(q, command, coded, surface, {lookup, LockResultBytes}, memory);
+    }
+};
 }

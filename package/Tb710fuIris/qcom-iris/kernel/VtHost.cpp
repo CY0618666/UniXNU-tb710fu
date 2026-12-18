@@ -52,6 +52,8 @@
 #include "IrisAccessUnit.h"
 #include "IrisPicture.h"
 #include "AvdQueue.h"
+#include "AvdDispatch.h"
+#include <libkern/copyio.h>
 #include "AvdFrames.h"
 #include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
@@ -2797,6 +2799,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
 
 #include "AvdQueue.inc"
 #include "AvdSurface.inc"
+#include "AvdDispatch.inc"
+#include "AvdClient.inc"
 
 extern "C" {
 

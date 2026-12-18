@@ -25,6 +25,9 @@ int main() {
     // CAPTURE results arrive in reverse order. An input buffer index
     // or a zero-based sequence must never be used as the Iris tag.
     uint64_t args[6];
+    assert(f.oldest() == f.find(a));
+    f.oldest()->arguments(args, 0x13b);
+    assert(args[2] == 0x13b && args[3] == 15);
     f.find(b)->arguments(args);
     Event e{};
     assert(event(0,args,6,e) && !e.value && !e.extra[1]);
@@ -34,5 +37,7 @@ int main() {
     f.find(a)->arguments(args);
     assert(event(0,args,6,e) && e.value == UINT32_MAX && e.extra[1] == 15);
     assert(f.retire(a));
+    assert(f.oldest() == f.find(c));
     assert(f.find(c)->sequence == 16 && f.retire(c) && f.idle());
+    assert(!f.oldest());
 }

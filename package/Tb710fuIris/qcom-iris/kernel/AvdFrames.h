@@ -11,10 +11,10 @@ public:
         int64_t tag;
         uint32_t sequence, surfaceId;
         uint32_t slot() const { return sequence & 15; }
-        template<class Word> void arguments(Word (&args)[6]) const {
+        template<class Word> void arguments(Word (&args)[6], int32_t status = 0) const {
             args[0] = 0;
             args[1] = sequence;
-            args[2] = 0;
+            args[2] = Word(int64_t(status));
             args[3] = slot();
             args[4] = args[5] = 0;
         }
@@ -34,6 +34,15 @@ public:
         if (!f) return false;
         pending[f->slot()] = {};
         return true;
+    }
+    const Frame *oldest() const {
+        const Frame *first = nullptr;
+        for (const auto &f : pending) if (f.tag && (!first || f.tag < first->tag)) first = &f;
+        return first;
+    }
+    bool busy(uint32_t id) const {
+        for (const auto &f : pending) if (f.tag && f.surfaceId == id) return true;
+        return false;
     }
     bool idle() const {
         for (const auto &f : pending) if (f.tag) return false;

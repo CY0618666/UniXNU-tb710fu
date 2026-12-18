@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+#include "AvdMapping.h"
+#include "AvdCreate.h"
+
+namespace avd26 {
+// One clear stream per connection. Only the validated transport owner
+// supplies the visible crop and parser backend. No registry defaults.
+struct Stream {
+    UserParserProfile profile;
+    Codec codec;
+    uint32_t width, height;
+    uint8_t profileId, depth;
+
+    bool valid() const {
+        if (!profile.valid() || width < 96 || height < 96 ||
+            uint64_t(width) * height > 4096ull * 2176) return false;
+        if (codec == Codec::AVC)
+            return profile.deviceType >= 13 && width <= 4096 && height <= 4096 && depth == 8 &&
+                   (profileId == 66 || profileId == 77 || profileId == 100);
+        return codec == Codec::HEVC && ((profileId == 1 && depth == 8) ||
+               (profileId == 2 && (depth == 8 || depth == 10)));
+    }
+
+    bool matches(Bytes in) const {
+        return valid() && in.matches(Method::Create) && word(in.data + 0x15c) == uint32_t(codec) &&
+               word(in.data + 0x11c) == 6 && word(in.data) == width &&
+               word(in.data + 4) == ((height + 15u) & ~15u);
+    }
+};
+
+enum class Stage { Initial, Registered, Running, Draining, Closed, Failed };
+
+inline bool permitted(Stage stage, Method method) {
+    if (stage == Stage::Closed || stage == Stage::Failed) return false;
+    switch (method) {
+        case Method::DeviceType: return true;
+        case Method::Receiver: return stage == Stage::Initial;
+        case Method::Create: return stage == Stage::Registered;
+        case Method::Map:
+        case Method::Submit: return stage == Stage::Running;
+        case Method::Destroy:
+        case Method::Unmap: return stage == Stage::Running || stage == Stage::Draining;
+        default: return false;
+    }
+}
+
+// Internal transport. A provider must authorize and bind a client before
+// returning it. Nothing here publishes or matches an IOService.
+#ifdef KERNEL
+struct Connection;
+Connection *connectStream(task_t owner, const Stream &stream);
+IOReturn dispatch(Connection *c, IOExternalMethodArguments &args);
+void disconnectStream(Connection *c);
+#endif
+}
+
+#ifdef KERNEL
+class Tb710fuIrisAVDClient : public IOUserClient {
+    OSDeclareDefaultStructors(Tb710fuIrisAVDClient)
+    IOLock *lifetime = nullptr;
+    task_t owner = nullptr;
+    avd26::Connection *connection = nullptr;
+    bool closing = false;
+    void shutdownConnection();
+public:
+    bool initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) override;
+    bool bind(const avd26::Stream &stream);
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *, OSObject *, void *) override;
+    IOReturn clientClose() override;
+    void free() override;
+};
+#endif

@@ -8,8 +8,17 @@ namespace avd26 {
 // populate them from a guess about an Apple device.
 struct UserParserProfile {
     uint32_t deviceType, parameter22, deviceCount, property10;
-    uint64_t instructionEntryBytes;
-    uint8_t decoderKind, mode;
+    uint64_t maxInstructionEntryBytes;
+
+    bool valid() const {
+        return deviceType && deviceCount && !parameter22 && property10 <= 1 &&
+               (maxInstructionEntryBytes == 0x100000 || maxInstructionEntryBytes == 0x800000);
+    }
+    // AVC and HEVC in 26C5035r use the large FIFO only above 2024
+    // complete groups of 4096 coded pixels and only if available.
+    uint64_t entryBytes(uint32_t width, uint32_t codedHeight) const {
+        return (uint64_t(width) * codedHeight >> 12) > 2024 ? maxInstructionEntryBytes : 0x100000;
+    }
 };
 
 struct CreateStorage {
@@ -20,11 +29,14 @@ struct CreateStorage {
     bool encode(const UserParserProfile &profile, Bytes request, uint8_t *reply, unsigned size,
                 uint8_t *control, unsigned capacity) const {
         if (!request.matches(Method::Create) || !reply || size != shape(Method::Create).outputBytes ||
-            !control || capacity < controlSize || !profile.deviceType || !profile.deviceCount || !profile.instructionEntryBytes ||
+            !control || capacity < controlSize || !profile.valid() ||
             !ringAddress || !auxiliaryAddress || !controlAddress ||
             ringAddress == auxiliaryAddress || ringAddress == controlAddress ||
             controlAddress == auxiliaryAddress) return false;
         const auto *in = request.data;
+        const uint32_t codec = word(in + 0x15c);
+        if ((codec != 1 && codec != 2) || word(in + 0x11c) != 6 ||
+            !word(in) || !word(in + 4)) return false;
         __builtin_memset(reply, 0, size);
         __builtin_memset(control, 0, controlSize);
         auto store = [reply](unsigned offset, auto value) {
@@ -33,15 +45,15 @@ struct CreateStorage {
         store(0x10, ringAddress);
         store(0x18, auxiliaryAddress);
         store(0x28, controlAddress);
-        store(0x38, profile.instructionEntryBytes);
+        store(0x38, profile.entryBytes(word(in), word(in + 4)));
         store(0x40, profile.deviceType);
         store(0x44, profile.parameter22);
         store(0xb4, profile.deviceCount);
         store(0xb8, profile.property10);
-        control[0] = profile.decoderKind;
+        control[0] = uint8_t(codec);
         control[1] = in[0x11c];
         control[2] = 1;
-        control[3] = profile.mode;
+        control[3] = in[0x1e];
         __builtin_memcpy(control + 4, in, 8);
         control[16] = in[0x13d] & 1;
         control[17] = word(in + 0x128) != 0;

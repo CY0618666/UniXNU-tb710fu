@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in VtHost.cpp to share its device sink, table and V4L2 setup.
-// No instance is published. The compatibility dispatcher still needs a
-// validated Create reply and an authoritative surface owner.
+// No instance is published. The connection owner supplies the profile.
 namespace avd26 {
 
 // Access IOKit's protected static notification API without instantiating
@@ -16,9 +15,9 @@ public:
         setAsyncReference64(ref, args.asyncWakePort, fn, ctx);
     }
 
-    static IOReturn send(OSAsyncReference64 &ref, const Frames::Frame &frame) {
+    static IOReturn send(OSAsyncReference64 &ref, const Frames::Frame &frame, int32_t status = 0) {
         io_user_reference_t args[6];
-        frame.arguments(args);
+        frame.arguments(args, status);
         return sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
     }
 };
@@ -34,18 +33,14 @@ struct Queue {
     struct Target {
         IOMemoryDescriptor *memory;
         iris::Picture layout;
-        IOUserClient *surfaceClient;
     } targets[16] = {};
     uint64_t progressAt = 0;
     bool hevc = false, first = true, draining = false, failed = false, eos = false;
+    bool portFailed = false;
 };
 
 static void releaseTarget(Queue::Target &target) {
     OSSafeReleaseNULL(target.memory);
-    if (target.surfaceClient) {
-        target.surfaceClient->clientClose();
-        OSSafeReleaseNULL(target.surfaceClient);
-    }
 }
 
 void closeQueue(Queue *q) {
@@ -114,6 +109,7 @@ IOReturn Receiver::attach(IOExternalMethodArguments &args) {
 bool prepareReply(Queue *q, task_t owner, Bytes request, const UserParserProfile &profile,
                   uint8_t *out, unsigned size) {
     if (!q || !q->first || q->failed || q->draining || !request.matches(Method::Create) ||
+        word(request.data + 0x15c) != (q->hevc ? 2u : 1u) ||
         word(request.data) != q->session.width ||
         word(request.data + 4) != ((q->session.height + 15u) & ~15u) ||
         word(request.data + 12) != q->session.nalLength) return false;
@@ -157,7 +153,7 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     }
     if (!q->progressAt) q->progressAt = mach_absolute_time();
     destination->retain();
-    q->targets[frame.slot()] = {destination, layout, nullptr};
+    q->targets[frame.slot()] = {destination, layout};
     out.queued = true;
     q->first = false;
     return kIOReturnSuccess;
@@ -182,9 +178,26 @@ static bool deliver(Queue *q, const ::Event &e) {
                         !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, target.layout.bytes);
     OSSafeReleaseNULL(map);
     const auto result = memory->complete();
-    if (!copied || result || Notification::send(q->ref, *frame)) return false;
+    if (!copied || result) return false;
+    if (Notification::send(q->ref, *frame)) {
+        q->portFailed = true;
+        return false;
+    }
     releaseTarget(target);
     return q->frames.retire(e.sec);
+}
+
+// Only after a terminal queue failure. No additional capture copies
+// can occur. Never retry an ambiguous send on a failed callback port.
+static void failPending(Queue *q) {
+    constexpr int32_t queueFailure = 0x13b;
+    closeDevice(&q->session);
+    while (const auto *frame = q->frames.oldest()) {
+        releaseTarget(q->targets[frame->slot()]);
+        if (!q->portFailed && Notification::send(q->ref, *frame, queueFailure))
+            q->portFailed = true;
+        q->frames.retire(frame->tag);
+    }
 }
 
 Step pump(Queue *q) {
