@@ -121,6 +121,11 @@ public:
         return true;
     }
 
+    bool idle() const {
+        for (const auto &slot : slots) if (slot.key) return false;
+        return true;
+    }
+
     // Discard the entire session only after its event source has stopped.
     void reset() {
         for (auto &s : slots) s = {};
