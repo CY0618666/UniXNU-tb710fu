@@ -54,6 +54,24 @@ int main() {
     Mapping m;
     const Bytes req{request,48}, unmap{drop,184};
     auto bind = [&] { return m.surface(req,{lookup,sizeof lookup},128,96); };
+    {
+        uint8_t packed[sizeof lookup];
+        memcpy(packed, lookup, sizeof lookup);
+        put(packed+0x48, 0x70343230);
+        put(packed+0xb8, 0x01030004);
+        put(packed+0x150, 0x01030008);
+        put(packed+0xa8, 172);
+        put(packed+0xb0, 172*96);
+        put(packed+0x138, 172*96);
+        put(packed+0x140, 172);
+        put(packed+0x148, 172*48);
+        put(packed+0x20, 172*144);
+        Mapping pm;
+        assert(pm.surface(req,{packed,sizeof packed},128,96));
+        pm = {};
+        packed[0xb8] = 2;
+        assert(!pm.surface(req,{packed,sizeof packed},128,96));
+    }
     request[41] = 2;
     assert(!bind());
     request[41] = 1;

@@ -13,16 +13,20 @@ struct Picture {
     uint64_t bytes;
     Plane y, uv;
     bool p010;
+    bool packed10 = false;
+
+    uint64_t rowBytes(uint64_t samples) const {
+        return packed10 ? ((samples + 2) / 3) * 4 : samples * (p010 ? 2u : 1u);
+    }
 
     bool fits(uint32_t width, uint32_t height) const {
-        if (!width || !height) return false;
+        if (!width || !height || (p010 && packed10)) return false;
         const uint64_t uvRows = (uint64_t(height) + 1) / 2;
         const uint64_t uvSamples = (uint64_t(width) + 1) & ~uint64_t(1);
-        const unsigned step = p010 ? 2 : 1;
         // Only accept Y followed by UV. Padding and a gap are both legal.
         return y.offset <= uv.offset && uv.offset <= bytes &&
                y.rows >= height && uv.rows >= uvRows &&
-               y.stride >= uint64_t(width) * step && uv.stride >= uvSamples * step &&
+               y.stride >= rowBytes(width) && uv.stride >= rowBytes(uvSamples) &&
                height <= (uv.offset - y.offset) / y.stride &&
                uvRows <= (bytes - uv.offset) / uv.stride;
     }
@@ -33,17 +37,34 @@ struct Picture {
 inline bool copyPicture(uint32_t width, uint32_t height,
                         const Picture &src, const uint8_t *in,
                         const Picture &dst, uint8_t *out) {
-    if (!in || !out || !src.fits(width, height) || !dst.fits(width, height)) return false;
+    if (!in || !out || src.packed10 || !src.fits(width, height) || !dst.fits(width, height)) return false;
     auto copy = [&](Plane a, Plane b, uint64_t samples, uint64_t rows) {
         const uint64_t active = samples * (src.p010 ? 2u : 1u);
-        if (src.p010 == dst.p010 && a.stride == active && b.stride == active) {
+        if (!dst.packed10 && src.p010 == dst.p010 && a.stride == active && b.stride == active) {
             __builtin_memcpy(out + b.offset, in + a.offset, rows * active);
             return;
         }
         for (uint64_t row = 0; row < rows; ++row) {
             const uint8_t *p = in + a.offset + row * a.stride;
             uint8_t *q = out + b.offset + row * b.stride;
-            if (src.p010 == dst.p010) {
+            if (dst.packed10) {
+                // Linear p420 packs three consecutive ten-bit components
+                // per little-endian word, including interleaved Cb/Cr.
+                auto component = [&](uint64_t x) -> uint32_t {
+                    if (!src.p010) return uint32_t(p[x]) << 2;
+                    return (p[2*x] >> 6) | (uint32_t(p[2*x+1]) << 2);
+                };
+                uint64_t x = 0;
+                for (; x + 3 <= samples; x += 3, q += 4) {
+                    uint32_t bits = component(x) | (component(x+1) << 10) | (component(x+2) << 20);
+                    __builtin_memcpy(q, &bits, 4);
+                }
+                if (x < samples) {
+                    uint32_t bits = component(x);
+                    if (x + 1 < samples) bits |= component(x+1) << 10;
+                    __builtin_memcpy(q, &bits, 4);
+                }
+            } else if (src.p010 == dst.p010) {
                 __builtin_memcpy(q, p, active);
             } else if (src.p010) {
                 for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];

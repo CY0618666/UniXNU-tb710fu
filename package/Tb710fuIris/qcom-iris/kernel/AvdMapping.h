@@ -81,7 +81,7 @@ struct Mapping {
             const auto w = wideWord(plane), size = wideWord(plane + 0x28);
             const uint64_t end = i ? layout.bytes : layout.uv.offset;
             if (!size || size > end - p.offset || !p.stride ||
-                p.rows > size / p.stride || w > p.stride / ((layout.p010 ? 2u : 1u) << i))
+                p.rows > size / p.stride || w > UINT32_MAX || layout.rowBytes(w << i) > p.stride)
                 return false;
             result.store(0x34 + 4*i, uint32_t(p.offset));
             result.store(0x4c + 4*i, uint32_t(p.stride));

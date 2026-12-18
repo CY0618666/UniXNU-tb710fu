@@ -77,11 +77,14 @@ inline bool lookupLayout(Bytes lookup, uint32_t ownedId, uint32_t width,
     if (read(0x80) || lookup.data[0x88 + 0x6c] || lookup.data[0x120 + 0x6c]) return false;
     const auto format = word(lookup.data + 0x48);
     const bool wide = format == 0x78343230 || format == 0x78663230; // x420, xf20
-    if (!wide && format != 0x34323076 && format != 0x34323066) return false; // 420v, 420f
+    const bool packed = format == 0x70343230; // p420, linear packed Main10
+    if (packed && (word(lookup.data + 0xb8) != 0x01030004 ||
+                   word(lookup.data + 0x150) != 0x01030008)) return false;
+    if (!packed && !wide && format != 0x34323076 && format != 0x34323066) return false; // 420v, 420f
     const auto plane = [&](unsigned at) {
         return iris::Plane{read(at + 0x18), read(at + 0x20), read(at + 8)};
     };
-    const iris::Picture layout{read(0x20), plane(0x88), plane(0x120), wide};
+    const iris::Picture layout{read(0x20), plane(0x88), plane(0x120), wide, packed};
     if (read(0x88) < width || read(0x120) < (uint64_t(width) + 1) / 2 ||
         !layout.fits(width, height)) return false;
     result = layout;
