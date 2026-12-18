@@ -35,6 +35,7 @@ struct Picture {
     Plane y, uv;
     bool p010;
     bool packed10 = false;
+    uint32_t column = 0, row = 0; // origin in a linear NV12 tile canvas
 
     uint64_t rowBytes(uint64_t samples) const {
         return packed10 ? ((samples + 2) / 3) * 4 : samples * (p010 ? 2u : 1u);
@@ -42,6 +43,12 @@ struct Picture {
 
     bool fits(uint32_t width, uint32_t height) const {
         if (!width || !height || (p010 && packed10)) return false;
+        if (column || row) {
+            if (p010 || packed10 || ((column | row) & 1) ||
+                width > UINT32_MAX - column || height > UINT32_MAX - row) return false;
+            width += column;
+            height += row;
+        }
         const uint64_t uvRows = (uint64_t(height) + 1) / 2;
         const uint64_t uvSamples = (uint64_t(width) + 1) & ~uint64_t(1);
         // Only accept Y followed by UV. Padding and a gap are both legal.
@@ -58,7 +65,8 @@ struct Picture {
 inline bool copyPicture(uint32_t width, uint32_t height,
                         const Picture &src, const uint8_t *in,
                         const Picture &dst, uint8_t *out) {
-    if (!in || !out || src.packed10 || !src.fits(width, height) || !dst.fits(width, height)) return false;
+    if (!in || !out || src.packed10 || src.column || src.row ||
+        !src.fits(width, height) || !dst.fits(width, height)) return false;
     auto copy = [&](Plane a, Plane b, uint64_t samples, uint64_t rows) {
         const uint64_t active = samples * (src.p010 ? 2u : 1u);
         if (!dst.packed10 && src.p010 == dst.p010 && a.stride == active && b.stride == active) {
@@ -102,8 +110,11 @@ inline bool copyPicture(uint32_t width, uint32_t height,
             }
         }
     };
-    copy(src.y, dst.y, width, height);
-    copy(src.uv, dst.uv, (uint64_t(width) + 1) & ~uint64_t(1), (uint64_t(height) + 1) / 2);
+    auto y = dst.y, uv = dst.uv;
+    y.offset += dst.row * y.stride + dst.column;
+    uv.offset += (dst.row / 2) * uv.stride + dst.column;
+    copy(src.y, y, width, height);
+    copy(src.uv, uv, (uint64_t(width) + 1) & ~uint64_t(1), (uint64_t(height) + 1) / 2);
     return true;
 }
 }

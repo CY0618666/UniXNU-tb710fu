@@ -77,6 +77,15 @@ int main() {
           {"40010c01ffff022000000300900000030000030096959409",
            "420101022000000300900000030000030096a001e020021c4d96565924caf0168080000003008000000f04",
            "4401c172b46240"});
+    // Synthetic Main-compatible HEVC Main Still Picture parameter sets.
+    check(Codec::HEVC, 512, 512, 1, 8,
+          {"40010c01ffff037000000300b000000300000300787024",
+           "420101037000000300b00000030000030078a0040200805887b9165537020206a402",
+           "4401c06172c8405324"});
+    uint8_t incompatible[] = {1,3,0x10,0,0,3,0};
+    SequenceBits still(incompatible, sizeof incompatible);
+    Sequence unsupported{};
+    assert(!unsupported.hevc(still) && still.ok());
     uint8_t zeros[32] = {};
     SequenceBits bits(zeros, sizeof zeros);
     bits.ue();

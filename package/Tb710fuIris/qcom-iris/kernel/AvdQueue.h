@@ -23,6 +23,7 @@ public:
     Receiver(const Receiver &) = delete;
     Receiver &operator=(const Receiver &) = delete;
     ~Receiver();
+    void reset();
     IOReturn attach(IOExternalMethodArguments &args);
 };
 Queue *openQueue(Receiver &receiver, const Configuration &config, uint32_t visibleHeight, Codec codec);

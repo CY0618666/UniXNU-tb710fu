@@ -52,7 +52,7 @@ struct Queue {
                (!pending || (pending < copiers && session.events[session.eventTail % 64].kind != MediaEvtEvent));
     }
     uint64_t progressAt = 0;
-    bool hevc = false, first = true, draining = false, failed = false, eos = false;
+    bool hevc = false, tiles = false, first = true, draining = false, failed = false, eos = false;
     bool portFailed = false;
 };
 
@@ -105,8 +105,11 @@ Queue *openQueue(Receiver &receiver, const Configuration &config, uint32_t heigh
     return q;
 }
 
-Receiver::~Receiver() {
+Receiver::~Receiver() { reset(); }
+
+void Receiver::reset() {
     if (ref[0]) IOUserClient::releaseAsyncReference64(ref);
+    bzero(ref, sizeof ref);
 }
 
 IOReturn Receiver::attach(IOExternalMethodArguments &args) {
@@ -131,6 +134,7 @@ bool prepareReply(Queue *q, task_t owner, Bytes request, const UserParserProfile
         word(request.data + 4) != ((q->session.height + 15u) & ~15u) ||
         word(request.data + 12) != q->session.nalLength) return false;
     if (!q->regions.create(owner, request, profile, out, size)) return false;
+    q->tiles = q->hevc && request.data[0x158] == 1;
     q->owner = owner;
     return true;
 }
@@ -147,6 +151,26 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
         destination->getLength() != layout.bytes || !surface.selectedBy(frame))
         return kIOReturnBadArgument;
     for (const auto &t : q->targets) if (t.memory == destination) return kIOReturnBusy;
+    if (q->tiles) {
+        // Snapshot the byte column and luma row from this command's slot.
+        // All bounds and plane addresses still come from the held surface.
+        constexpr unsigned origin = 0xe38;
+        static_assert(origin + 8 <= CreateStorage::slotSize && CreateStorage::slots == 16);
+        const auto *ring = static_cast<const uint8_t *>(q->regions.ring.memory->getBytesNoCopy());
+        const auto *entry = ring + frame.slot() * CreateStorage::slotSize + origin;
+        const auto xy = __atomic_load_n(reinterpret_cast<const uint64_t *>(entry), __ATOMIC_RELAXED);
+        const auto x = uint32_t(xy), y = uint32_t(xy >> 32);
+        if (x || y) {
+            // The tile canvas path supports linear 8-bit 4:2:0. Packed
+            // Main10 and P010 still require a separate surface per tile.
+            if (layout.packed10 || layout.p010 || (x & 63) || (y & 1) ||
+                x > UINT32_MAX - s->width || y > UINT32_MAX - s->height ||
+                !lookupLayout(lookup, surface.surfaceId, x + s->width, y + s->height, layout))
+                return kIOReturnBadArgument;
+            layout.column = x;
+            layout.row = y;
+        }
+    }
     unsigned i = 0;
     while (i < OutputBuffers && s->output[i].queued) ++i;
     if (i == OutputBuffers) return kIOReturnBusy;

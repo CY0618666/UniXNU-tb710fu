@@ -47,6 +47,22 @@ int main() {
     bad = packed;
     bad.uv.stride = 7;
     assert(!bad.fits(3,2));
+    uint8_t canvas[768], tile[192];
+    memset(tile, 0x53, sizeof tile);
+    memset(canvas, 0xcd, sizeof canvas);
+    iris::Picture single{192, {0,64,2}, {128,64,1}, false};
+    iris::Picture grid{768, {0,128,4}, {512,128,2}, false, false, 64, 2};
+    assert(iris::copyPicture(64,2,single,tile,grid,canvas));
+    for (unsigned i = 0; i < sizeof canvas; ++i)
+        assert(canvas[i] == ((i % 128 >= 64 && (i / 128 == 2 || i / 128 == 3 || i / 128 == 5)) ? 0x53 : 0xcd));
+    assert(!grid.fits(65,2) && !grid.fits(64,3));
+    grid.row = UINT32_MAX - 1;
+    assert(!grid.fits(64,2));
+    grid.row = 1;
+    assert(!grid.fits(64,2));
+    grid.row = 0;
+    grid.column = UINT32_MAX - 1;
+    assert(!grid.fits(64,2));
     for (unsigned depth = 1; depth <= 2; ++depth) {
         uint8_t src[160], dst[120];
         for (unsigned i = 0; i < sizeof src; ++i) src[i] = uint8_t(i*71 + 33);

@@ -447,7 +447,7 @@ int main() {
     assert(!connectStream(22, profile));
     // Exercise thread start failure, empty EOS, cancellation with a pending
     // surface, port failure, normal completion and terminal CAPTURE failure.
-    for (unsigned it = 0; it < 600; ++it) {
+    for (unsigned it = 0; it <= 600; ++it) {
         auto *c = connectStream(21, profile);
         assert(c);
         IOExternalMethodArguments a;
@@ -480,6 +480,15 @@ int main() {
         failStart = it % 6 == 0;
         req[4] = 112;
         assert(call(Method::Create, req) == kIOReturnBadArgument && active == 0);
+        if (it == 600) {
+            uint8_t invalid[4] = {1};
+            assert(call(Method::Destroy, invalid) == kIOReturnBadArgument);
+            assert(!call(Method::Destroy, zero) && releases == 601);
+            assert(call(Method::Destroy, zero) == kIOReturnNotReady);
+            disconnectStream(c);
+            assert(releases == 601 && !active);
+            break;
+        }
         req[4] = 96;
         auto result = call(Method::Create, req);
         if (failStart)
@@ -577,8 +586,8 @@ int main() {
     }
     assert(failures == 100 && sends == 300);
     assert(imported == 200);
-    assert(activity.clients == 600 && activity.creates == 500);
+    assert(activity.clients == 601 && activity.creates == 500);
     assert(activity.accepted == 400 && activity.delivered == 100);
     assert(activity.maps == 400 * 3 + 193);
-    printf("600 connections: %d async sends, %d port releases\n", sends, releases);
+    printf("601 connections: %d async sends, %d port releases\n", sends, releases);
 }

@@ -104,8 +104,14 @@ struct Sequence {
         if (layers > 6 || r.read(2)) return false;
         r.read(1);
         profile = uint8_t(r.read(5));
-        if (profile != 1 && profile != 2) return false;
-        r.read(32);
+        const uint32_t compatible = r.read(32);
+        // Main Still Picture. Keep the original VPS/SPS intact for
+        // Iris. Only negotiate the Main path when the SPS explicitly
+        // declares Main compatibility, with a single temporal layer.
+        if (profile == 3) {
+            if (layers || !(compatible & (1u << 30))) return false;
+            profile = 1;
+        } else if (profile != 1 && profile != 2) return false;
         const auto source = r.read(2);
         if (source == 1) return false; // interlaced only
         r.read(30); r.read(16);

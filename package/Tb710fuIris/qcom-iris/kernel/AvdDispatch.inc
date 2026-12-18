@@ -211,12 +211,23 @@ struct Connection {
                 if (!result) stage = Stage::Registered;
                 return result;
             }
-            case Method::Create: return create(in, out);
+            case Method::Create: {
+                const auto result = create(in, out);
+                if (result && stage == Stage::Registered) stage = Stage::Rejected;
+                return result;
+            }
             case Method::Map: return map(in, out);
             case Method::Unmap: return unmap(in);
             case Method::Submit: return submit(in);
             case Method::Destroy:
                 if (word(in.data)) return kIOReturnBadArgument;
+                // A rejected Create still owns the registered callback.
+                // The plugin sends Destroy even if a queue never opened.
+                if (stage == Stage::Rejected) {
+                    receiver.reset();
+                    stage = Stage::Closed;
+                    return kIOReturnSuccess;
+                }
                 if (stage != Stage::Running) return kIOReturnBusy;
                 stage = drain(queue) ? Stage::Draining : Stage::Failed;
                 join();
