@@ -908,6 +908,8 @@ IOReturn Tb710fuBluetooth::newUserClient(task_t owningTask, void *securityID, UI
 bool Tb710fuBluetoothClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
     if (type != 0u) return false;
+    if (clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return false;
     return IOUserClient::initWithTask(owningTask, securityID, type);
 }
 
@@ -918,6 +920,7 @@ bool Tb710fuBluetoothClient::start(IOService *provider)
         btprintf("user client refused: the transport is not live (raise bt=)\n");
         return false;
     }
+    setProperty(kIOUserClientDefaultLockingKey, true);
     return true;
 }
 
@@ -985,6 +988,7 @@ IOReturn Tb710fuBluetoothClient::readHci(OSObject *, void *, IOExternalMethodArg
     if (!arguments->structureOutput || !arguments->scalarOutput) return kIOReturnBadArgument;
     uint32_t want = arguments->scalarInputCount ? (uint32_t)arguments->scalarInput[0] : 0u;
     if (want > kHciEventCap) want = kHciEventCap;
+    if (want > arguments->structureOutputSize) want = (uint32_t)arguments->structureOutputSize;
     IOLockLock(gLock);
     const uint32_t got = gReady ? ringPop(static_cast<uint8_t *>(arguments->structureOutput), want) : 0u;
     IOLockUnlock(gLock);

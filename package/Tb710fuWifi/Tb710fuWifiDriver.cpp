@@ -1498,6 +1498,10 @@ int controlReadMbuf(void *source, void *destination, size_t length)
 
 errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int)
 {
+    if (!information) {
+        if (packet) mbuf_freem(packet);
+        return EINVAL;
+    }
     auto *owner = static_cast<ControlClient *>(information);
     const int status = nw_wifi_control_receive(owner->session, mbuf_pkthdr_len(packet), controlReadMbuf, packet);
     mbuf_freem(packet);
@@ -1506,11 +1510,13 @@ errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet,
 
 void controlReceived(kern_ctl_ref, uint32_t, void *information, int)
 {
+    if (!information) return;
     nw_wifi_control_writable(static_cast<ControlClient *>(information)->session);
 }
 
 errno_t controlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length)
 {
+    if (!information) return EINVAL;
     if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
     if (!length) return EINVAL;
     if (!bytes || *length < sizeof(uint64_t)) {
