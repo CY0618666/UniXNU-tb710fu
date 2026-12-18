@@ -284,7 +284,9 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
     if (command(supplicant, text, 0)) goto fail;
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id,
-              password_length ? "WPA-PSK WPA-PSK-SHA256" : "NONE");
+              !password_length ? "NONE OWE" :
+              password_length == 64 ? "WPA-PSK WPA-PSK-SHA256" :
+                                      "WPA-PSK WPA-PSK-SHA256 SAE");
   if (command(supplicant, text, 0)) goto fail;
   if (password_length) {
     char encoded[4 * 64 + 1];
@@ -302,13 +304,16 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
       forced_memzero(text, sizeof(text));
       if (result) goto fail;
     }
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto RSN", id);
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto RSN WPA", id);
     if (command(supplicant, text, 0)) goto fail;
-    /* Keep unicast on AES even when the AP needs a legacy group key. */
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP", id);
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP GCMP-256 GCMP CCMP-256 TKIP", id);
     if (command(supplicant, text, 0)) goto fail;
     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
     if (command(supplicant, text, 0)) goto fail;
+    if (password_length != 64) {
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_pwe 2", id);
+      (void)command(supplicant, text, 0);
+    }
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
   if (command(supplicant, text, 0)) goto fail;

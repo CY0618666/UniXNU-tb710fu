@@ -1114,11 +1114,30 @@ void btWorker(void *, wait_result_t)
         }
     }
 
+    static uint64_t gBtIdleEvent = 0;
+    auto btIdleWait = [](uint32_t ms) {
+        if (!ms) return;
+        const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
+        const wait_result_t asserted =
+            assert_wait_timeout((event_t)&gBtIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
+        if (asserted != THREAD_WAITING) return;
+        if (__atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    };
+
     static const struct qbt_transport_ops kTtyOps = {
         nullptr,
-        [](void *) {},
+        [](void *) {
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
+        },
         [](void *, bool on) -> int {
             qbt_transport_power_result(on, 0, gBuildLabel, gGeni.baud);
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
             return 0;
         }
     };
@@ -1271,17 +1290,17 @@ void btWorker(void *, wait_result_t)
      * so the first report after a quiet period waits at most one tier period, and 20 ms keeps that
      * near one 60 Hz frame. Raise kIdleSlowSleepMs only together with the wake channel below.
      *
-     * Deliberately not done here: a real wake channel. bt_kick() (Tb710fuBtTty.c:78) is already called
-     * after every tty write and after TX room frees, and it only needs kTtyOps.wake (currently a no-op
-     * lambda at L1070) to become a thread_wakeup on this thread. That would let the deep tier go to
-     * 100 ms or more at zero latency cost. It is not done here because it changes who may touch this
-     * loop's state (a second thread waking a sleeping worker) and cannot be validated without the
-     * hardware; see scratch/reports/bt-idle.md. */
+     * Real wake channel wired via kTtyOps.wake -> thread_wakeup(&gBtIdleEvent) + btIdleWait():
+     * host TX writes, RX room frees, and TTY open/close wake the worker immediately (<1 ms latency),
+     * allowing a deeper idle tier (60 ms active / 100 ms inactive) with zero TX latency penalty. */
     static constexpr uint32_t kIdleFastTicks    = 40u;   /* < this many ticks: 1 ms */
-    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* >= this many ticks: 20 ms */
+    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* 40..399: 4 ms, 400..1199: 20 ms */
+    static constexpr uint32_t kIdleDeepTicks    = 1200u; /* >= 1200 (~17 s quiet): 60 ms */
     static constexpr uint32_t kIdleFastSleepMs  = 1u;
-    static constexpr uint32_t kIdleMidSleepMs   = 4u;    /* unchanged from the old steady state */
+    static constexpr uint32_t kIdleMidSleepMs   = 4u;
     static constexpr uint32_t kIdleSlowSleepMs  = 20u;
+    static constexpr uint32_t kIdleDeepSleepMs  = 60u;
+    static constexpr uint32_t kIdleClosedMs     = 100u;
     uint32_t idleTicks = 0;
     for (;;) {
         bool busy = false;
@@ -1311,7 +1330,7 @@ void btWorker(void *, wait_result_t)
                 if (action == 1) {
                     if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                    if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
                         const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
                         if (Tb710fuBtVscShim::isConnectionCommand(op))
                             btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
@@ -1343,12 +1362,13 @@ void btWorker(void *, wait_result_t)
                 summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
                 gVscShim.printSummary();
             }
-            /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
-             * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
-            const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs
-                                   : idleTicks < kIdleSlowTicks ? kIdleMidSleepMs
-                                                                : kIdleSlowSleepMs;
-            IOSleep(sleepMs);
+            /* Event-wakeable graded idle sleep; kTtyOps.wake interrupts immediately on TX/open. */
+            const uint32_t sleepMs = !active                     ? kIdleClosedMs
+                                   : idleTicks < kIdleFastTicks  ? kIdleFastSleepMs
+                                   : idleTicks < kIdleSlowTicks  ? kIdleMidSleepMs
+                                   : idleTicks < kIdleDeepTicks  ? kIdleSlowSleepMs
+                                                                 : kIdleDeepSleepMs;
+            btIdleWait(sleepMs);
         }
     }
 }

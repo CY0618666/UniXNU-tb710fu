@@ -334,7 +334,7 @@ extern "C" void native_tb710fu_services_start(void)
         if (step == nullptr) {
             aks->setProperty("NativeSandboxGrantProcess",
                              "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
-                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen");
+                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd");
         }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
