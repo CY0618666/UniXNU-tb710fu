@@ -491,9 +491,11 @@ int main() {
         }
         req[4] = 96;
         auto result = call(Method::Create, req);
-        if (failStart)
+        if (failStart) {
             assert(result == kIOReturnNoResources && !active && !wideWord(out + 16));
-        else {
+            assert(call(Method::Destroy, zero) == kIOReturnSuccess);
+            assert(call(Method::Destroy, zero) == kIOReturnNotReady);
+        } else {
             assert(!result && active == 3);
             assert(word(out + 0x40) == profile.deviceType);
             uint8_t lateScratch[184] = {};
@@ -589,5 +591,50 @@ int main() {
     assert(activity.clients == 601 && activity.creates == 500);
     assert(activity.accepted == 400 && activity.delivered == 100);
     assert(activity.maps == 400 * 3 + 193);
-    printf("601 connections: %d async sends, %d port releases\n", sends, releases);
+    // Valid but unsupported HEVC 4:0:0 monochrome alpha SPS (profile=4, 512x512).
+    {
+        auto *c = connectStream(21, profile);
+        assert(c);
+        IOExternalMethodArguments a;
+        a.in[8] = 3;
+        uint8_t out[3528] = {}, zero[4] = {};
+        auto call = [&](Method m, uint8_t *in) {
+            IOExternalMethodArguments b;
+            b.selector = uint32_t(m);
+            b.structureInput = in;
+            b.structureInputSize = shape(m).inputBytes;
+            b.structureOutput = out;
+            b.structureOutputSize = shape(m).outputBytes;
+            b.asyncReferenceCount = 0;
+            b.asyncWakePort = 0;
+            return dispatch(c, b);
+        };
+        assert(!dispatch(c, a));
+        const uint8_t alphaParams[] = {
+            0, 0, 0, 24,
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5a, 0x95, 0x94, 0x09,
+            0, 0, 0, 24,
+            0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x03, 0x00, 0x5a, 0xc0, 0x10, 0x08, 0x02, 0x01, 0x70,
+            0, 0, 0, 7,
+            0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40,
+        };
+        uint8_t req[464] = {};
+        put(req, 512);
+        put(req + 4, 512);
+        put(req + 8, uint32_t(sizeof alphaParams) | (4u << 24));
+        put(req + 12, 4);
+        req[0x11c] = 6;
+        req[0x15c] = uint8_t(Codec::HEVC);
+        uintptr_t ptr = (uintptr_t)alphaParams;
+        memcpy(req + 0x148, &ptr, 8);
+        assert(call(Method::Create, req) == kIOReturnUnsupported && !active);
+        assert(activity.unsupported == 1 && activity.invalid == 601 && activity.rejectedProfile == 4);
+        assert(call(Method::Destroy, zero) == kIOReturnSuccess && releases == 602);
+        assert(call(Method::Destroy, zero) == kIOReturnNotReady);
+        disconnectStream(c);
+        assert(!active && !clients && releases == 602);
+    }
+    printf("602 connections: %d async sends, %d port releases\n", sends, releases);
 }

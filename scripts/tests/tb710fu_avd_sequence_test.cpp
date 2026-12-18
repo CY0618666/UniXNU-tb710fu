@@ -82,10 +82,43 @@ int main() {
           {"40010c01ffff037000000300b000000300000300787024",
            "420101037000000300b00000030000030078a0040200805887b9165537020206a402",
            "4401c06172c8405324"});
+    // HEVC Range Extensions 4:0:0 monochrome alpha plane (512x512, profile=4, compat=0x08000000).
+    {
+        const auto abi = irisParser;
+        const char *alphaNals[] = {
+            "40010c01ffff04080000030090000003000003005a959409",
+            "42010104080000030090000003000003005ac01008020170",
+            "4401c172b46240",
+        };
+        uint8_t data[256] = {}, create[464] = {};
+        unsigned count = 0;
+        for (const char *nal : alphaNals) {
+            unsigned size = unsigned(strlen(nal)) / 2;
+            count += 4;
+            data[count - 1] = uint8_t(size);
+            auto hex = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+            for (unsigned i = 0; i < size; ++i)
+                data[count++] = uint8_t(hex(nal[2 * i]) * 16 + hex(nal[2 * i + 1]));
+        }
+        put(create, 512);
+        put(create + 4, 512);
+        put(create + 8, count | (4u << 24));
+        put(create + 12, 4);
+        create[0x11c] = 6;
+        create[0x15c] = uint8_t(Codec::HEVC);
+        Bytes request{create, sizeof create};
+        Configuration cfg{};
+        Sequence seq{};
+        Stream s{};
+        assert(configuration(request, {data, count}, cfg));
+        assert(Sequence::parseStatus(Codec::HEVC, cfg, seq) == SequenceStatus::Unsupported);
+        assert(Stream::negotiateStatus(abi, request, cfg, s) == SequenceStatus::Unsupported);
+        assert(!Stream::negotiate(abi, request, cfg, s));
+    }
     uint8_t incompatible[] = {1,3,0x10,0,0,3,0};
     SequenceBits still(incompatible, sizeof incompatible);
     Sequence unsupported{};
-    assert(!unsupported.hevc(still) && still.ok());
+    assert(unsupported.hevc(still) == SequenceStatus::Unsupported && still.ok());
     uint8_t zeros[32] = {};
     SequenceBits bits(zeros, sizeof zeros);
     bits.ue();

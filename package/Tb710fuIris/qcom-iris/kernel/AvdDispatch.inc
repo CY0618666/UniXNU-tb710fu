@@ -85,11 +85,19 @@ struct Connection {
         auto *copy = static_cast<uint8_t *>(IOMalloc(length));
         if (!copy) return kIOReturnNoMemory;
         Configuration config{};
-        const bool valid = !copyin(address, copy, length) && configuration(in, {copy, length}, config) &&
-                           Stream::negotiate(profile, in, config, stream);
-        if (valid) queue = openQueue(receiver, config, stream.height, stream.codec);
+        auto status = SequenceStatus::Invalid;
+        uint32_t spsProfile = 0;
+        if (!copyin(address, copy, length) && configuration(in, {copy, length}, config)) {
+            status = Stream::negotiateStatus(profile, in, config, stream, &spsProfile);
+            if (status == SequenceStatus::Ok) queue = openQueue(receiver, config, stream.height, stream.codec);
+        }
         IOFree(copy, length);
-        if (!valid) return kIOReturnBadArgument;
+        if (status != SequenceStatus::Ok) {
+            const bool unsupported = status == SequenceStatus::Unsupported;
+            activity.record(activity.rejectedProfile, spsProfile);
+            activity.count(unsupported ? activity.unsupported : activity.invalid);
+            return unsupported ? kIOReturnUnsupported : kIOReturnBadArgument;
+        }
         if (!queue) return kIOReturnNotReady;
         thread_t thread;
         if (!prepareReply(queue, owner, in, stream.profile, out, shape(Method::Create).outputBytes) ||
@@ -227,6 +235,14 @@ struct Connection {
                     receiver.reset();
                     stage = Stage::Closed;
                     return kIOReturnSuccess;
+                }
+                if (stage == Stage::Failed) {
+                    const bool hadQueue = queue != nullptr;
+                    join();
+                    releaseResources();
+                    receiver.reset();
+                    stage = Stage::Closed;
+                    return hadQueue ? kIOReturnIOError : kIOReturnSuccess;
                 }
                 if (stage != Stage::Running) return kIOReturnBusy;
                 stage = drain(queue) ? Stage::Draining : Stage::Failed;

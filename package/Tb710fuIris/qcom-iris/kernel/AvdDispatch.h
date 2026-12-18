@@ -11,6 +11,7 @@ struct Activity {
     // Distinguish an incompatible map from the subsequent rejected
     // command. Never export addresses, surface IDs or bitstream contents.
     uint32_t surfaces, coded, mapFault, submitFault;
+    uint32_t unsupported, invalid, rejectedProfile;
     void record(uint32_t &field, uint32_t value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
     void count(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
     void fail(uint32_t method, uint32_t status) {
@@ -38,15 +39,23 @@ struct Stream {
                word(in.data + 4) == ((height + 15u) & ~15u);
     }
 
-    static bool negotiate(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out) {
-        if (!abi.valid() || !in.matches(Method::Create) || word(in.data + 0x11c) != 6) return false;
+    static SequenceStatus negotiateStatus(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out,
+                                          uint32_t *spsProfile = nullptr) {
+        if (!abi.valid() || !in.matches(Method::Create) || word(in.data + 0x11c) != 6) return SequenceStatus::Invalid;
         const auto codec = Codec(word(in.data + 0x15c));
         Sequence seq{};
-        if (!Sequence::parse(codec, cfg, seq)) return false;
+        const auto status = Sequence::parseStatus(codec, cfg, seq, spsProfile);
+        if (status != SequenceStatus::Ok) return status;
         const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth, seq.level};
-        if (!stream.matches(in)) return false;
+        if (word(in.data) != stream.width || word(in.data + 4) != ((stream.height + 15u) & ~15u))
+            return SequenceStatus::Invalid;
+        if (!stream.valid()) return SequenceStatus::Unsupported;
         out = stream;
-        return true;
+        return SequenceStatus::Ok;
+    }
+
+    static bool negotiate(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out) {
+        return negotiateStatus(abi, in, cfg, out) == SequenceStatus::Ok;
     }
 };
 
@@ -55,7 +64,7 @@ enum class Stage { Initial, Registered, Rejected, Running, Draining, Closed, Fai
 inline bool permitted(Stage stage, Method method) {
     if (stage == Stage::Closed) return method == Method::Unmap;
     if (stage == Stage::Rejected) return method == Method::Create || method == Method::Destroy;
-    if (stage == Stage::Failed) return false;
+    if (stage == Stage::Failed) return method == Method::Destroy;
     switch (method) {
         case Method::DeviceType: return true;
         case Method::Receiver: return stage == Stage::Initial;

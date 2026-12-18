@@ -3,6 +3,7 @@
 #include "AvdReplay.h"
 
 namespace avd26 {
+enum class SequenceStatus { Ok, Invalid, Unsupported };
 // Read only the sequence prefix needed to cross-check the Create request.
 // Input is a bounded private copy. Parse one progressive 4:2:0 sequence.
 class SequenceBits {
@@ -54,66 +55,97 @@ struct Sequence {
     uint32_t width = 0, height = 0;
     uint8_t profile = 0, depth = 0, level = 0;
 
-    bool crop(SequenceBits &r, uint32_t w, uint32_t h) {
-        if (!w || !h || w > 8192 || h > 8192 || ((w | h) & 1)) return false;
+    SequenceStatus crop(SequenceBits &r, uint32_t w, uint32_t h) {
+        if (!w || !h || w > 8192 || h > 8192 || ((w | h) & 1)) return SequenceStatus::Invalid;
         if (r.read(1)) {
             const auto left = r.ue(), right = r.ue(), top = r.ue(), bottom = r.ue();
+            if (!r.ok() || right >= w / 2 || bottom >= h / 2) return SequenceStatus::Invalid;
             // Iris copies from the top left. No origin adjustment here.
-            if (left || top || right >= w / 2 || bottom >= h / 2) return false;
+            if (left || top) return SequenceStatus::Unsupported;
             w -= right * 2;
             h -= bottom * 2;
         }
-        if (!r.ok()) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
         width = w;
         height = h;
-        return true;
+        return SequenceStatus::Ok;
     }
 
-    bool avc(SequenceBits &r) {
+    SequenceStatus avc(SequenceBits &r) {
         profile = uint8_t(r.read(8));
         depth = 8;
         r.read(8); // constraint flags
         level = uint8_t(r.read(8));
-        if (r.ue() > 31) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (r.ue() > 31) return SequenceStatus::Invalid;
+        if (!r.ok()) return SequenceStatus::Invalid;
         if (profile == 100) {
-            if (r.ue() != 1 || r.ue() || r.ue() || r.read(1) || r.read(1)) return false;
-        } else if (profile != 66 && profile != 77) return false;
-        if (r.ue() > 12) return false;
+            const auto chromaFormat = r.ue();
+            if (!r.ok()) return SequenceStatus::Invalid;
+            if (chromaFormat != 1) return SequenceStatus::Unsupported;
+            const auto luma = r.ue();
+            if (!r.ok()) return SequenceStatus::Invalid;
+            if (luma) return SequenceStatus::Unsupported;
+            const auto chroma = r.ue();
+            if (!r.ok()) return SequenceStatus::Invalid;
+            if (chroma) return SequenceStatus::Unsupported;
+            if (r.read(1) || r.read(1)) return SequenceStatus::Unsupported;
+            if (!r.ok()) return SequenceStatus::Invalid;
+        } else if (profile != 66 && profile != 77) return SequenceStatus::Unsupported;
+        const auto frameNumBits = r.ue();
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (frameNumBits > 12) return SequenceStatus::Invalid;
         const auto order = r.ue();
+        if (!r.ok()) return SequenceStatus::Invalid;
         if (!order) {
-            if (r.ue() > 12) return false;
+            const auto pocBits = r.ue();
+            if (!r.ok()) return SequenceStatus::Invalid;
+            if (pocBits > 12) return SequenceStatus::Invalid;
         } else if (order == 1) {
             r.read(1);
             r.ue(); r.ue(); // signed offsets consume the same code lengths
             const auto count = r.ue();
-            if (count > 255) return false;
+            if (!r.ok()) return SequenceStatus::Invalid;
+            if (count > 255) return SequenceStatus::Invalid;
             for (unsigned i = 0; i < count; ++i) r.ue();
-        } else if (order != 2) return false;
-        if (r.ue() > 16) return false;
+        } else if (order != 2) return SequenceStatus::Invalid;
+        const auto refFrames = r.ue();
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (refFrames > 16) return SequenceStatus::Invalid;
         r.read(1);
         const auto x = r.ue(), y = r.ue();
-        if (x >= 256 || y >= 256 || !r.read(1)) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (x >= 256 || y >= 256) return SequenceStatus::Invalid;
+        const auto frameMbsOnly = r.read(1);
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (!frameMbsOnly) return SequenceStatus::Unsupported;
         r.read(1);
         return crop(r, (x + 1) * 16, (y + 1) * 16);
     }
 
-    bool hevc(SequenceBits &r) {
+    SequenceStatus hevc(SequenceBits &r) {
         r.read(4);
         const auto layers = r.read(3);
         r.read(1);
-        if (layers > 6 || r.read(2)) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (layers > 6) return SequenceStatus::Invalid;
+        const auto profileSpace = r.read(2);
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (profileSpace) return SequenceStatus::Unsupported;
         r.read(1);
         profile = uint8_t(r.read(5));
         const uint32_t compatible = r.read(32);
+        if (!r.ok()) return SequenceStatus::Invalid;
         // Main Still Picture. Keep the original VPS/SPS intact for
         // Iris. Only negotiate the Main path when the SPS explicitly
         // declares Main compatibility, with a single temporal layer.
         if (profile == 3) {
-            if (layers || !(compatible & (1u << 30))) return false;
+            if (layers || !(compatible & (1u << 30))) return SequenceStatus::Unsupported;
             profile = 1;
-        } else if (profile != 1 && profile != 2) return false;
+        } else if (profile != 1 && profile != 2) return SequenceStatus::Unsupported;
         const auto source = r.read(2);
-        if (source == 1) return false; // interlaced only
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (source == 1) return SequenceStatus::Unsupported; // interlaced only
         r.read(30); r.read(16);
         level = uint8_t(r.read(8));
         uint32_t flags[6] = {};
@@ -123,47 +155,64 @@ struct Sequence {
             if (flags[i] & 2) { r.read(32); r.read(32); r.read(24); }
             if (flags[i] & 1) r.read(8);
         }
-        if (r.ue() > 15 || r.ue() != 1) return false;
+        const auto spsId = r.ue();
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (spsId > 15) return SequenceStatus::Invalid;
+        const auto chromaFormat = r.ue();
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (chromaFormat != 1) return SequenceStatus::Unsupported;
         const uint32_t w = r.ue(), h = r.ue();
-        if (!crop(r, w, h)) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
+        const auto cropStatus = crop(r, w, h);
+        if (cropStatus != SequenceStatus::Ok) return cropStatus;
         const auto luma = r.ue(), chroma = r.ue();
-        if (!r.ok() || chroma != luma || (luma && (profile != 2 || luma != 2))) return false;
+        if (!r.ok()) return SequenceStatus::Invalid;
+        if (chroma != luma || (luma && (profile != 2 || luma != 2))) return SequenceStatus::Unsupported;
         depth = uint8_t(8 + luma);
-        return true;
+        return SequenceStatus::Ok;
     }
 
-    static bool parse(Codec codec, const Configuration &config, Sequence &out) {
+    static SequenceStatus parseStatus(Codec codec, const Configuration &config, Sequence &out,
+                                      uint32_t *spsProfile = nullptr) {
+        if (spsProfile) *spsProfile = 0;
         const bool h = codec == Codec::HEVC;
         auto bytes = config.parameters;
         const auto len = config.lengthBytes;
         if ((!h && codec != Codec::AVC) || !bytes.data || !bytes.size || bytes.size > 4096 ||
-            (len != 1 && len != 2 && len != 4)) return false;
+            (len != 1 && len != 2 && len != 4)) return SequenceStatus::Invalid;
         Sequence seq{};
         bool haveSps = false, havePps = false, haveVps = !h;
         while (bytes.size) {
-            if (bytes.size < len) return false;
+            if (bytes.size < len) return SequenceStatus::Invalid;
             uint32_t size = 0;
             for (unsigned i = 0; i < len; ++i) size = (size << 8) | bytes.data[i];
             bytes.data += len;
             bytes.size -= len;
             const unsigned header = h ? 2 : 1;
-            if (size <= header || size > bytes.size || (bytes.data[0] & 0x80)) return false;
-            if (h && ((bytes.data[0] & 1) || bytes.data[1] != 1)) return false;
+            if (size <= header || size > bytes.size || (bytes.data[0] & 0x80)) return SequenceStatus::Invalid;
+            if (h && ((bytes.data[0] & 1) || bytes.data[1] != 1)) return SequenceStatus::Invalid;
             const unsigned type = h ? (bytes.data[0] >> 1) : (bytes.data[0] & 31);
             if (type == (h ? 33u : 7u)) {
                 SequenceBits r(bytes.data + header, size - header);
-                if (haveSps || !(h ? seq.hevc(r) : seq.avc(r))) return false;
+                if (haveSps) return SequenceStatus::Invalid;
+                const auto status = h ? seq.hevc(r) : seq.avc(r);
+                if (spsProfile) *spsProfile = seq.profile;
+                if (status != SequenceStatus::Ok) return status;
                 haveSps = true;
             } else if (type == (h ? 34u : 8u)) havePps = true;
             else if (h && type == 32) haveVps = true;
-            else if (type != (h ? 39u : 6u)) return false;
+            else if (type != (h ? 39u : 6u)) return SequenceStatus::Invalid;
             bytes.data += size;
             bytes.size -= size;
         }
         if (!haveSps || !havePps || !haveVps || seq.width != config.width ||
-            ((seq.height + 15u) & ~15u) != config.codedHeight) return false;
+            ((seq.height + 15u) & ~15u) != config.codedHeight) return SequenceStatus::Invalid;
         out = seq;
-        return true;
+        return SequenceStatus::Ok;
+    }
+
+    static bool parse(Codec codec, const Configuration &config, Sequence &out) {
+        return parseStatus(codec, config, out) == SequenceStatus::Ok;
     }
 };
 }
