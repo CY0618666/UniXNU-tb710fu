@@ -1,6 +1,6 @@
 # AppleAVD interoperability notes
 
-The board now provides an opt-in Iris service and a per-connection
+The board now provides a boot-enabled Iris service and a per-connection
 IOUserClient. See [tablet validation](#tablet-validation) for the current
 status. Earlier sections record the evidence available at each revision.
 
@@ -318,17 +318,25 @@ the registry properties or a device type based on the test fixture.
 
 ## Tablet validation
 
-These results apply to macOS 27.3 build 26C5035r. The normal PV transport
-remains available. The experimental AppleAVD service handles clear
-progressive AVC and HEVC only. Registration is opt-in for the current
-boot. Use the following on the tablet after login, with Safari closed.
-Reboot to return to the default transport.
+These results apply to macOS 27.3 build 26C5035r. PL222 automatically
+registers AppleAVD after the PV transport and waits up to 15 seconds for
+the board's Metal provider. The normal PV transport remains available.
+The service handles clear progressive AVC, HEVC and compatible HEVC still
+pictures. Check registration before launching the test app.
 
 ```sh
-sudo sysctl kern.tb710fu_iris33_avd=1
+sysctl kern.tb710fu_iris33_avd
 python3 scripts/tests/tb710fu_avd_registry.py
 sysctl -n hw.tb710fu_iris33_status
 ```
+
+A value of 1 means registered and 2 means registration is in progress.
+Zero means inactive. Negative numbers identify initialization failures.
+Use the boot argument `tb710fu-iris33-avd=0` to retain only the standard
+PV path at startup. With that argument and a working PV service, the
+previous manual command `sudo sysctl kern.tb710fu_iris33_avd=1` remains
+available after login. The existing `vt-paravirt=0` disables automatic
+registration of both transports.
 
 * PL215 published `Tb710fuIrisAVD` with parser ABI 26, a 1 MiB FIFO and
   one device. The IORegistry dictionaries were present under IOResources
@@ -383,8 +391,7 @@ and failed the isolation check. The repeat and the HEVC run each completed
 60 pictures plus one additional picture, with distinct pixel samples.
 Between the AVC runs, VTDecoderXPCService also attempted a 512 by 512
 HEVC tile session. Create and subsequent cleanup failed. The two errors
-remain in the cumulative AVD counter. Tile mode is unverified and outside
-the supported progressive video path.
+remained in the cumulative AVD counter on PL221. See the PL222 notes below.
 
 Each foreground run below played an eight-second, 240-picture, 30 fps
 clip to the end. Input, Iris output and AVD delivery each increased by
@@ -421,6 +428,68 @@ After closing the test tabs the system-wide media totals were 38 opens,
 38 closes and zero ioctl errors. No freeze occurred during this test.
 Long-term stability, protected media and playback on arbitrary sites
 remain unverified.
+
+### PL222 HEVC still pictures and capture copies
+
+The 512 by 512 failure reproduced in ImageIO with a Main Still Picture
+SPS (profile 3). The plugin called Destroy after the failed Create. The
+driver now negotiates the Main path for single-layer profile 3 streams
+that explicitly signal Main compatibility. It retains all parameter-set
+bytes for Iris and still checks bit depth, chroma, level and dimensions.
+Destroy following a rejected Create releases the registered callback
+once. The original failure remains visible in the counters.
+
+Create byte `+0x158` selects tile mode. A tile submit snapshots the
+byte column and luma row from the shared slot at `+0xe38`. A nonzero
+origin requires a linear 8-bit canvas with an aligned byte column, even
+row, sufficient logical dimensions and validated strides and extents.
+The driver rejects concurrent writes to the same destination. Packed
+and wide 10-bit pictures require a separate surface per tile.
+
+For Main10 capture, the CPU packs twelve P010 components into two
+64-bit words. Large wired allocations on this arm64 board use XNU's
+cache maintenance over the mapped kernel range before reading the VPU
+output and after writing the IOSurface. The capture stays queued to the
+copy worker until it completes. Delivery remains ordered.
+
+To repeat the still-image test, stop other video playback, compile on
+the tablet and run one local file at a time. Pass the expected hardware
+delivery count. In these two ImageIO runs the plugin submitted twice
+per tile in one session. Other inputs may have different counts.
+
+```sh
+clang -fobjc-arc -O2 scripts/tests/tb710fu_heic_tiles.m -o /tmp/tb710fu-tiles \
+    -framework Foundation -framework ImageIO -framework CoreGraphics
+/tmp/tb710fu-tiles "/Library/User Pictures/Flowers/Whiterose.heic" 2
+/tmp/tb710fu-tiles "/System/Library/Desktop Pictures/iMac Blue.heic" 72
+```
+
+Compare the premultiplied RGBA SHA-256 with the same source on the reference
+path. The RGBX digest separately masks the fourth byte. The hardware verdict checks
+the system-wide session, picture and error counters separately.
+
+### PL223 sequence negotiation
+
+The `unsupported` and `invalid` counters distinguish a feature outside
+the supported decoder range from an invalid Create configuration.
+Both contribute to `err`. The last parsed profile on rejection is in
+`rejected_profile`. Zero can mean parsing stopped before the profile.
+The profile alone cannot prove the chroma format or identify the client.
+The plugin can also log an initialization failure for a rejected codec.
+
+To reproduce an auxiliary alpha request, compile the ImageIO tool above
+with ARC and create a new file once. Keep the file across both runs.
+
+```sh
+/tmp/tb710fu-tiles --make-alpha ./alpha.heic
+shasum -a 256 ./alpha.heic
+/tmp/tb710fu-tiles ./alpha.heic 2
+```
+
+The PL222 fixture contains a Main color image and a separate profile 4
+alpha image. Two hardware deliveries can cover the color image alone.
+Compare the premultiplied RGBA digest, the hardware verdict and the
+counter deltas. A correctly rendered image can include software fallback.
 
 ### Repeat the Safari test
 
