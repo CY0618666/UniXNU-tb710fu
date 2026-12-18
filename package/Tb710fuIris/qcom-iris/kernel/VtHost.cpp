@@ -49,6 +49,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
+#include "IrisAccessUnit.h"
 #include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
 
@@ -2648,25 +2649,6 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
-// Whether a sample is a sync sample: its first VCL NAL unit an HEVC IRAP picture (types 16-23) or an H.264 IDR one (5).
-bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
-    while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (!length || length > uint32_t(end - p)) return false;
-        if (hevcSession(s)) {
-            const unsigned type = (p[0] >> 1) & 0x3f;
-            if (type < 32) return type >= 16 && type <= 23;
-        } else {
-            const unsigned type = p[0] & 0x1f;
-            if (type >= 1 && type <= 5) return type == 5;
-        }
-        p += length;
-    }
-    return false;
-}
-
 // dfrm: the frame's NAL units as Annex B, kept for the worker (selector 3 never waits for an OUTPUT buffer).
 int queueFrame(Session *s, const uint8_t *m, uint32_t n);
 
@@ -2708,7 +2690,9 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
-    const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    iris::AccessUnit plan(hevcSession(s));
+    if (!plan.appendSample(sdat.body, sdat.size, s->nalLength)) return -12909;
+    const bool sync = plan.isSync();
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -2741,32 +2725,23 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         s->resync = false;
     }
     if (!s->outputStreaming) return -12902;
-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
+    // Resume can enqueue replay frames with parameter sets. Decide the prefix
+    // only after replay, and consume it only when we actually queue a picture.
+    const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+    if (plan.size() > UINT32_MAX - prefix) return -12909;
+    const uint32_t capacity = prefix + plan.size();
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
-    uint32_t at = 0;
-    const uint8_t start[4] = {0, 0, 0, 1};
-    if (!s->parametersSent) {
-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-        at = s->parameterSetsSize;
-        s->parametersSent = true;
+    if (prefix) memcpy(bytes, s->parameterSets, prefix);
+    iris::AccessUnit picture(hevcSession(s), bytes + prefix, plan.size());
+    if (!picture.appendSample(sdat.body, sdat.size, s->nalLength) ||
+        picture.size() != plan.size() || picture.isSync() != sync ||
+        picture.temporalId() != plan.temporalId()) {
+        IOFree(bytes, capacity);
+        return -12909;
     }
-    const uint32_t prefix = at;
-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
-    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
-    uint8_t tid = 0;
-    bool vcl = !hevcSession(s);
-    while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
-        if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
-        memcpy(bytes + at, start, 4);
-        memcpy(bytes + at + 4, p, length);
-        at += 4 + length;
-        p += length;
-    }
+    const uint32_t at = capacity;
+    const uint8_t tid = picture.temporalId();
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {
@@ -2816,6 +2791,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
+    s->parametersSent = true;
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
     ++s->pendingFrames;
     ++s->statIn;
