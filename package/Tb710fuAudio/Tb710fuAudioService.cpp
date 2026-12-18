@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // The TB710FU audio service's user-facing half: the IOService whose IORegistry properties name the
 // ABI (Tb710fuAudioAbi.h) and the IOUserClient a CoreAudio HAL plugin opens to drive it.
 //
@@ -77,7 +77,7 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
     if (!IOUserClient::start(provider)) return false;
     device = OSDynamicCast(Tb710fuAudioDevice, provider);
     if (!device) return false;
-    setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+    setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
     __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
     return true;
 }

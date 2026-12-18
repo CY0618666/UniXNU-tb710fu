@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo TB710FU (SM8650Q-AB) Bluetooth: Qualcomm WCN7850 "Hamilton" on QUP wrapper 2 serial engine 6
 // (uart14, 0x00898000), over GENI HSUART with hardware RTS/CTS, plus the QCA patch/NVM loader.
 //
@@ -920,7 +920,7 @@ bool Tb710fuBluetoothClient::start(IOService *provider)
         btprintf("user client refused: the transport is not live (raise bt=)\n");
         return false;
     }
-    setProperty(kIOUserClientDefaultLockingKey, true);
+    setProperty("IOUserClientDefaultLocking", true);
     return true;
 }
 
