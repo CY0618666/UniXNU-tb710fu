@@ -361,8 +361,8 @@ static int vt_paravirt_sysctl(struct sysctl_oid *oidp, void *, int, struct sysct
 static struct sysctl_oid vt_paravirt_oid;
 static struct sysctl_oid iris_avd_oid;
 
-// Root-only opt-in for the running boot. Allow a desktop test without
-// making an untested codec available to loginwindow on the next boot.
+// Report automatic registration and allow a root-only manual request
+// when automatic registration was disabled for this boot.
 static int iris_avd_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     int value = iris_avd_attach(0);
     const int error = sysctl_handle_int(oidp, &value, 0, req);
@@ -403,8 +403,14 @@ int vt_paravirt_attach(void) {
     iris_avd_oid.oid_name = "tb710fu_iris33_avd";
     iris_avd_oid.oid_handler = iris_avd_sysctl;
     iris_avd_oid.oid_fmt = "I";
-    iris_avd_oid.oid_descr = "Enable experimental Iris33 clear AVD transport until reboot";
+    iris_avd_oid.oid_descr = "Iris33 clear AVD registration state";
     iris_avd_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&iris_avd_oid);
-    return enabled ? publish() : 0;
+    if (!enabled) return 0;
+    const int result = publish();
+    uint32_t native = 1;
+    PE_parse_boot_argn("tb710fu-iris33-avd", &native, sizeof native);
+    // Preserve the PV transport if there is no suitable Metal provider.
+    if (!result && native) iris_avd_attach(1);
+    return result;
 }

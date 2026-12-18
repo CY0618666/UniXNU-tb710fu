@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU clear video transport for the macOS 26C5035r user parser.
-// The optional metaclasses are registered only on an explicit request,
-// independently of the standard UniXNU paravirtualization transport.
+// Register after the standard UniXNU paravirtualization transport.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
@@ -106,7 +105,8 @@ static int publishIrisAVD() {
     // Keep both codec dictionaries on the decoder and do not change any
     // properties of the accelerator itself.
     auto *match = IOService::serviceMatching("AGXAccelerator");
-    auto *render = match ? IOService::waitForMatchingService(match, 1000000000ULL) : nullptr;
+    // The two board drivers start on separate workers during boot.
+    auto *render = match ? IOService::waitForMatchingService(match, 15000000000ULL) : nullptr;
     OSSafeReleaseNULL(match);
     if (!render) return -4;
     auto *prop = render->copyProperty("MetalPluginName");
