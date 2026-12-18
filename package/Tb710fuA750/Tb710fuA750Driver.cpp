@@ -1846,8 +1846,8 @@ void dcvsWorker(void *, wait_result_t)
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = screenOn && (displayWaitAgeNs <= 120000000ull ||
-                                             highRateAgeNs <= (saver ? 80000000ull : 160000000ull));
+        const bool dispBoost = screenOn && (displayWaitAgeNs <= 180000000ull ||
+                                             highRateAgeNs <= (saver ? 100000000ull : 220000000ull));
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);

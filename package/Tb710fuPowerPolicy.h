@@ -16,7 +16,7 @@ struct Policy {
 };
 
 constexpr Policy policies[] = {
-    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 240, 16, 16},
+    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
     {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
     {{1459200, 2112000, 2419200, 2112000}, 1536000, 7, 400,  8,  8},
 };
@@ -62,7 +62,7 @@ struct SubmitWindow {
             ageNs[i] += elapsedNs;
         }
         if (!delta) return false;
-        if (delta >= 2 || count == 3 || (count && ageNs[0] <= 24000000ull)) {
+        if (delta >= 2 || count == 3 || (count && ageNs[0] <= 36000000ull)) {
             reset();
             return true;
         }
