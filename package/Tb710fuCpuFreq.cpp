@@ -523,7 +523,7 @@ void governorThread(void *, wait_result_t) {
         // Sample inside a 144 Hz frame during interaction. Leave static screens
         // on the normal cadence and use the slow tier only with the panel dark.
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
-        tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
+        tb710fu_governor_wait(quietPanel ? 250u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
         const bool screenOff = tb710fu_backlight_is_off();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;

@@ -1861,7 +1861,7 @@ void dcvsWorker(void *, wait_result_t)
         idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
                           ? 6u
                           : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
-                                 ? (screenOn && extended ? policy.idleGpuMs : 40u)
+                                 ? (!screenOn ? 250u : (extended ? policy.idleGpuMs : 40u))
                                  : ((stockDvfs == 1u) ? 16u : 32u));
         const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
         // Downshift only when the next OPP should stay below the 55% ramp-up
