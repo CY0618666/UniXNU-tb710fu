@@ -55,7 +55,9 @@ inline bool directSurface(Bytes map) {
     return word(p) && word(p) != UINT32_MAX && word(p + 8) == 1 &&
            !word(p + 12) && !word(p + 16) && word(p + 20) == 3 &&
            !word(p + 24) && !word(p + 28) && !word(p + 32) && !word(p + 36) &&
-           p[40] == 1 && !p[41] && !p[42] && !p[43] && !p[44];
+           // 0x127d7c supplies a boolean for the reference pool. The
+           // mapper at 0xe0c28 copies it to byte 41 on the first try.
+           p[40] == 1 && p[41] <= 1 && !p[42] && !p[43] && !p[44];
 }
 
 // Same lookup result layout as VtHost::lookupSurface. Authority and

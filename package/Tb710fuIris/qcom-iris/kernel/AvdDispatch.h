@@ -8,6 +8,10 @@
 namespace avd26 {
 struct Activity {
     uint32_t clients, creates, maps, accepted, delivered, failures, selector, error;
+    // Distinguish an incompatible map from the subsequent rejected
+    // command. Never export addresses, surface IDs or bitstream contents.
+    uint32_t surfaces, coded, mapFault, submitFault;
+    void record(uint32_t &field, uint32_t value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
     void count(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
     void fail(uint32_t method, uint32_t status) {
         __atomic_store_n(&selector, method, __ATOMIC_RELAXED);

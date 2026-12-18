@@ -395,10 +395,12 @@ int main() {
             else {
                 uint8_t map[48] = {7}, drop[184] = {}, cmd[2888] = {};
                 map[8] = map[40] = 1;
+                map[41] = 1;
                 map[20] = 3;
                 assert(!call(Method::Map, map) && !call(Method::Map, map) && clients == 1);
                 memcpy(drop, out, 176);
                 put(map, UINT32_MAX);
+                map[41] = 0;
                 map[20] = 5;
                 map[42] = 1;
                 ptr = (uintptr_t)sample;

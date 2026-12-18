@@ -24,7 +24,14 @@ struct Binding {
     IOReturn install(Queue *q, Bytes request) {
         if (!q || current_task() != q->owner || map.refs || !request.matches(Method::Map))
             return kIOReturnBadArgument;
-        if (!directSurface(request)) return map.coded(request) ? kIOReturnSuccess : kIOReturnUnsupported;
+        if (!directSurface(request)) {
+            if (map.coded(request)) {
+                activity.count(activity.coded);
+                return kIOReturnSuccess;
+            }
+            activity.record(activity.mapFault, word(request.data) == UINT32_MAX ? 1 : 2);
+            return kIOReturnUnsupported;
+        }
         const uint64_t id = word(request.data);
         client = openSurfaceClient(q->owner);
         if (!client) return kIOReturnNotReady;
@@ -32,14 +39,21 @@ struct Binding {
         auto refuse = [this](IOReturn error) { clear(); return error; };
         if (!lookup) return refuse(kIOReturnNoMemory);
         auto result = surfaceMethod(client, SurfaceLookup, &id, 1, nullptr, 0, lookup, LockResultBytes);
-        if (result) return refuse(result);
+        if (result) {
+            activity.record(activity.mapFault, 3);
+            return refuse(result);
+        }
         const auto &s = q->session;
-        if (!map.surface(request, {lookup, LockResultBytes}, s.width, s.height))
+        if (!map.surface(request, {lookup, LockResultBytes}, s.width, s.height)) {
+            activity.record(activity.mapFault, 4);
             return refuse(kIOReturnUnsupported);
+        }
         const auto base = wideWord(lookup), length = wideWord(lookup + 0x20);
         if (!base || length > UINT64_MAX - base) return refuse(kIOReturnBadArgument);
         memory = IOMemoryDescriptor::withAddressRange(base, length, kIODirectionInOut, q->owner);
-        return memory ? kIOReturnSuccess : refuse(kIOReturnNoMemory);
+        if (!memory) return refuse(kIOReturnNoMemory);
+        activity.count(activity.surfaces);
+        return kIOReturnSuccess;
     }
 
     IOReturn submit(Queue *q, Bytes command, const CodedBuffer &coded) {

@@ -54,6 +54,13 @@ int main() {
     Mapping m;
     const Bytes req{request,48}, unmap{drop,184};
     auto bind = [&] { return m.surface(req,{lookup,sizeof lookup},128,96); };
+    request[41] = 2;
+    assert(!bind());
+    request[41] = 1;
+    assert(bind());
+    request[41] = 0;
+    assert(!m.addRef(req));
+    m = {};
     for (auto at : {0x80,0x18,0xf4,0x18c,0xb0,0x148,0x120,0x138}) {
         lookup[at] ^= 1;
         assert(!bind() && !m.refs);

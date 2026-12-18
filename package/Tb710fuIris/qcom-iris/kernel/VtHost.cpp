@@ -2816,9 +2816,11 @@ bool iris_avd_available(void) {
 int iris_avd_report(char *out, size_t cap) {
     const auto &a = avd26::activity;
     auto read = [](const uint32_t &value) { return __atomic_load_n(&value, __ATOMIC_RELAXED); };
-    return snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x\n",
+    return snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x"
+                    " surfaces=%u coded=%u map_fault=%u submit_fault=%u\n",
                     read(a.clients), read(a.creates), read(a.maps), read(a.accepted), read(a.delivered),
-                    read(a.failures), read(a.selector), read(a.error));
+                    read(a.failures), read(a.selector), read(a.error), read(a.surfaces), read(a.coded),
+                    read(a.mapFault), read(a.submitFault));
 }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {

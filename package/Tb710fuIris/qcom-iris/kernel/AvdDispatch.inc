@@ -157,9 +157,14 @@ struct Connection {
 
     IOReturn submit(Bytes in) {
         Submission frame{};
-        if (!submission(in, frame) || frame.status || !frame.sampleBytes ||
-            frame.sampleBytes > queue->session.output[0].length ||
-            (!queue->first && frame.sequence != nextSequence)) return kIOReturnBadArgument;
+        auto invalid = [](unsigned reason) {
+            activity.record(activity.submitFault, reason);
+            return kIOReturnBadArgument;
+        };
+        if (!submission(in, frame)) return invalid(1);
+        if (frame.status) return invalid(2);
+        if (!frame.sampleBytes || frame.sampleBytes > queue->session.output[0].length) return invalid(3);
+        if (!queue->first && frame.sequence != nextSequence) return invalid(4);
         Mapping *source = nullptr;
         Binding *dest = nullptr;
         for (auto &b : bindings) {
@@ -167,7 +172,8 @@ struct Connection {
             if (b.map.covers(in, frame.sampleBytes)) source = &b.map;
             if (b.memory && word(b.map.request) == frame.selected) dest = &b;
         }
-        if (!source || !dest) return kIOReturnBadArgument;
+        if (!source || !dest) return invalid(!dest ? 5 : 6);
+        if (frame.selected != (frame.usePrimary ? frame.primary : frame.alternate)) return invalid(7);
         auto *copy = static_cast<uint8_t *>(IOMalloc(frame.sampleBytes));
         if (!copy) return kIOReturnNoMemory;
         CodedBuffer coded;
@@ -177,6 +183,7 @@ struct Connection {
                              {copy, frame.sampleBytes}))
             result = dest->submit(queue, in, coded);
         IOFree(copy, frame.sampleBytes);
+        if (result) activity.record(activity.submitFault, result == kIOReturnBusy ? 8 : 9);
         if (!result) {
             nextSequence = frame.sequence + 1;
             activity.count(activity.accepted);
