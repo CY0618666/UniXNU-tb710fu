@@ -33,6 +33,7 @@ extern "C" void tb710fu_iris33_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_watchdog_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
@@ -450,6 +451,12 @@ extern "C" void native_tb710fu_services_start(void)
      * CamSS + pure-kernel Virtual UVC 1.1 matched natively by UVCAssistant. */
     if (tb710fu_camera_start) {
         tb710fu_camera_start();
+    }
+
+    /* Publish IOWatchdog nub so /usr/libexec/watchdogd connects cleanly
+     * instead of trapping on brk #1. Disable with tb710fu-watchdog=0. */
+    if (tb710fu_watchdog_start) {
+        tb710fu_watchdog_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the
