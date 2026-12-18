@@ -30,7 +30,7 @@ if(sample){
   ctx=c.getContext('2d',{willReadFrequently:true});
 }
 let n=0, seen=0, done=false, visible=true;
-const gaps=[];
+const gaps=[], pauses=[];
 let last, distance=0;
 if(flags.has('scroll')){
   v.style.cssText='position:fixed;top:0;left:0';
@@ -43,6 +43,7 @@ if(flags.has('scroll')){
   function scroll(t){
     if(done)return;
     if(last!==undefined)gaps.push(t-last);
+    if(t-last>25 && pauses.length<32) pauses.push([Math.round(v.currentTime*1000),t-last,scrollY]);
     last=t;
     distance=Math.max(distance,scrollY);
     scrollTo(0,7*(240-Math.abs(gaps.length%480-240)));
@@ -58,12 +59,14 @@ function finish(reason) {
     width:v.videoWidth,height:v.videoHeight,dropped:q.droppedVideoFrames,total:q.totalVideoFrames};
   if(gaps.length){
     gaps.sort((a,b)=>a-b);
-    report.scroll={distance,samples:gaps.length,p95:gaps[Math.floor(gaps.length*.95)],
+    report.scroll={pauses,distance,samples:gaps.length,p95:gaps[Math.floor(gaps.length*.95)],
       max:gaps.at(-1),over25:gaps.filter(t=>t>25).length};
     scrollTo(0,0);
   }
   label.textContent=JSON.stringify(report);
-  v.pause(); v.removeAttribute('src'); v.load();
+  // A second load() after clearing src reopened the decoder for one
+  // picture on 26C5035r. Do not initiate another resource selection.
+  v.pause(); v.removeAttribute('src');
   fetch('result',{method:'POST',body:JSON.stringify(report)});
 }
 function tick(t,m){
@@ -187,11 +190,10 @@ def main():
     time.sleep(2)
     after = counters()
     delta = {k: after[k] - v for k, v in before.items()}
-    # Safari can open a second session at the end and decode one more
-    # picture. Report the actual totals. Do not assume a particular
-    # reason for the extra picture or count it as an extra visible frame.
+    # A single clip must account for exactly one decoder session.
+    # Counters are system-wide. Keep any excess work visible in the report.
     extra = delta['delivered'] - args.frames
-    complete = (delta['creates'], extra) in ((1, 0), (2, 1))
+    complete = delta['creates'] == 1 and extra == 0
     ok = (report.get('reason') == 'ended' and report.get('visible') and
           (not args.scroll or report.get('scroll', {}).get('distance', 0) > 0) and
           (args.timing_only or (report.get('images') or 0) > 1) and report.get('n', 0) > 1 and

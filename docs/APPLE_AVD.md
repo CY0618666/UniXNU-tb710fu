@@ -504,8 +504,8 @@ python3.13 scripts/tests/tb710fu_safari_inline.py /path/to/eight-seconds.mp4 240
 
 The script serves only that clip and its inline video page on loopback.
 It checks the ended event, distinct canvas samples and the change in
-kernel counters through teardown. It expects one new session or the
-observed two-session pattern with one extra picture. It checks balanced
+kernel counters through teardown. It expects exactly one new session and the requested
+number of decoded pictures. It checks balanced
 opens and closes, matching counts for input, AVD delivery and Iris output,
 and zero new AVD or media ioctl errors. The counters are system-wide and cumulative.
 An open client or a hardware capability flag alone cannot verify playback.
@@ -548,3 +548,47 @@ strict counter check with four creates and 243 deliveries. The second
 passed with two creates and 241 deliveries. Both had 9 ms p95 animation
 intervals and maxima of 32 and 29 ms respectively. No changes were made
 to the acceptance criteria. Profile 4 alpha remains unsupported.
+
+### PL228 session isolation and alpha verification
+
+On 26C5035r the inline test used to call `load()` after removing the
+video source. In six PL226 trials with a 240-frame HEVC clip (three
+with controls, three without), the first session closed after 240
+outputs and another delivered one picture. Delaying cleanup by three
+seconds delayed the second creation until 3.13 and 3.19 seconds after
+close. Omitting the explicit load yielded exactly 240 pictures in one
+session in both trials. The earlier four-session observation has not
+been reproduced in isolation. Keep all increments in the report.
+
+The PL224 direct monochrome test used the original auxiliary HEVC
+parameter sets and sample from a 512 by 512 ImageIO fixture. The client
+created a session, mapped six destinations and queued one sample. Iris
+returned HFI_ERROR_STREAM_UNSUPPORTED (0x04000008) with zero pictures.
+PL228 retains software fallback for this auxiliary item.
+
+Run `/tmp/tb710fu-tiles ./alpha.heic 4` for the combined check. The
+PL228 fixture SHA-256 was
+`9896285c3069a4285b8a17f088fa41f0e92b1800614d9ea46a555150eae9673d`.
+The premultiplied RGBA SHA-256 matched PL223 at
+`eb9fe47ca7d6bc0fb2c2e652d77eee338dceffefc1dffa2ee1657ede892d8e6d`.
+Only two color pictures reached the output counter. The full hardware
+test failed. The 2-picture and 72-picture system HEIC tests passed and
+matched their earlier digests.
+
+PL228 kernel 4be7652 booted with UUID D71C2356-0097-3B3A-9EF7-13FBC298C475.
+Only frame copy workers use BASEPRI_USER_INITIATED. Firmware events and
+delivery retain their existing priorities. On the paired 8-second tests
+with no explicit load, PL226 maximum callback gaps were 39 and 38 ms.
+PL228 measured 27, 36 and 32 ms. These small samples do not establish a
+guaranteed improvement. Startup load and page work still matter.
+
+Across 15 scroll runs at 3840 by 2160, each clip opened and closed one
+session. All 5,520 coded pictures reached AVD delivery. The 8-second
+runs reported 236 to 240 presented frames and the 16-second runs reported
+478 to 480. Three alternating 16-second trials with native controls had
+maximum animation callback gaps of 23, 43 and 41 ms. Omitting controls
+in the comparison pages gave 27, 27 and 25 ms. The default test retains
+native controls. The script records the first 32 gaps over 25 ms as
+[media time in ms, callback gap in ms, vertical scroll offset in CSS
+pixels]. The two gaps above 40 ms at 3.375 and 3.468 seconds warrant
+further compositor tracing. Their cause remains unconfirmed.
