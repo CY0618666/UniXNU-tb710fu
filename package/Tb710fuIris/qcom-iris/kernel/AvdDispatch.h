@@ -53,7 +53,8 @@ struct Stream {
 enum class Stage { Initial, Registered, Running, Draining, Closed, Failed };
 
 inline bool permitted(Stage stage, Method method) {
-    if (stage == Stage::Closed || stage == Stage::Failed) return false;
+    if (stage == Stage::Closed) return method == Method::Unmap;
+    if (stage == Stage::Failed) return false;
     switch (method) {
         case Method::DeviceType: return true;
         case Method::Receiver: return stage == Stage::Initial;

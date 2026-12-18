@@ -17,7 +17,10 @@ struct Connection {
     void releaseResources() {
         closeQueue(queue);
         queue = nullptr;
-        for (auto &binding : bindings) binding.clear();
+        // AppleVideoDecoder destroys the decoder before unwinding the
+        // pool and scratch maps. Drop all storage at once, but leave the
+        // connection's bounded descriptors for exact late Unmap calls.
+        for (auto &binding : bindings) binding.releaseStorage();
     }
 
     void wake() {
@@ -148,7 +151,7 @@ struct Connection {
         }
         for (auto &b : bindings) {
             if (!b.map.refs || !echoesMap(in, b.map.descriptor())) continue;
-            if (!b.map.removeRef(in, queue->frames.busy(word(b.map.request)))) return kIOReturnBusy;
+            if (!b.map.removeRef(in, queue && queue->frames.busy(word(b.map.request)))) return kIOReturnBusy;
             if (!b.map.refs) b.clear();
             return kIOReturnSuccess;
         }

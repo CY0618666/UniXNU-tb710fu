@@ -413,6 +413,7 @@ int main() {
         else {
             assert(!result && active == 3);
             assert(word(out + 0x40) == profile.deviceType);
+            uint8_t lateScratch[184] = {};
             if (it == 1) {
                 alignas(4096) static uint8_t pool[193][4096];
                 uint8_t alloc[48] = {}, unmap[184] = {};
@@ -426,14 +427,20 @@ int main() {
                     memcpy(alloc + 24, &base, 8);
                     assert(call(Method::Map, alloc) == (i == 192 ? kIOReturnNoSpace : kIOReturnSuccess));
                     if (!i) memcpy(unmap, out, 176);
+                    if (i == 1) memcpy(lateScratch, out, 176);
                 }
                 unmap[176] = 1;
                 assert(!call(Method::Unmap, unmap) && !call(Method::Map, alloc));
                 assert(call(Method::Map, alloc) == kIOReturnBusy);
             }
-            if (it % 6 == 1)
+            if (it % 6 == 1) {
                 assert(!call(Method::Destroy, zero));
-            else {
+                if (it == 1) {
+                    lateScratch[176] = 1;
+                    assert(!call(Method::Unmap, lateScratch));
+                    assert(call(Method::Unmap, lateScratch) == kIOReturnBadArgument);
+                }
+            } else {
                 uint8_t map[48] = {7}, drop[184] = {}, cmd[2888] = {};
                 map[8] = map[40] = 1;
                 map[41] = 1;
@@ -473,6 +480,19 @@ int main() {
                     IOLockUnlock(s->lock);
                     auto ret = call(Method::Destroy, zero);
                     assert(((sendErr || it % 6 == 5) ? ret != 0 : ret == 0) && lastSeq == it);
+                    if (!ret) {
+                        assert(!clients && !active && !c->queue && surface.refs == 1);
+                        assert(call(Method::Submit, cmd) == kIOReturnNotReady);
+                        assert(call(Method::Map, map) == kIOReturnNotReady);
+                        drop[0x98] ^= 1;
+                        assert(call(Method::Unmap, drop) == kIOReturnBadArgument);
+                        drop[0x98] ^= 1;
+                        assert(!call(Method::Unmap, drop));
+                        assert(call(Method::Unmap, drop) == kIOReturnBadArgument);
+                        memcpy(drop, cmd + 16, 176);
+                        assert(!call(Method::Unmap, drop));
+                        assert(call(Method::Unmap, drop) == kIOReturnBadArgument);
+                    }
                 }
             }
         }

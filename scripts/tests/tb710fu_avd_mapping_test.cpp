@@ -32,6 +32,8 @@ int main() {
     assert(!permitted(Stage::Draining,Method::Submit));
     assert(permitted(Stage::Draining,Method::Unmap));
     assert(!permitted(Stage::Closed,Method::DeviceType));
+    assert(permitted(Stage::Closed,Method::Unmap));
+    assert(!permitted(Stage::Closed,Method::Destroy));
     static_assert(sizeof(Mapping) < 256, "bounded connection table");
 
     uint8_t request[48] = {7}, lookup[0xc68] = {}, drop[184] = {};

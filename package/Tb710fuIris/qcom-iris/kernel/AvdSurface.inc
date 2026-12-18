@@ -8,7 +8,7 @@ struct Binding {
     uint8_t *lookup = nullptr;
     IOMemoryDescriptor *memory = nullptr;
 
-    void clear() {
+    void releaseStorage() {
         OSSafeReleaseNULL(memory);
         if (client) {
             client->clientClose();
@@ -18,6 +18,10 @@ struct Binding {
             IOFree(lookup, LockResultBytes);
             lookup = nullptr;
         }
+    }
+
+    void clear() {
+        releaseStorage();
         map = {};
     }
 
