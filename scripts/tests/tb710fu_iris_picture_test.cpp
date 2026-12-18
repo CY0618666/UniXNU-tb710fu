@@ -86,17 +86,17 @@ int main() {
     grid.column = UINT32_MAX - 1;
     assert(!grid.fits(64,2));
     for (unsigned depth = 1; depth <= 2; ++depth) {
-        uint8_t src[160], dst[120];
+        uint8_t src[2112], dst[1440];
         for (unsigned i = 0; i < sizeof src; ++i) src[i] = uint8_t(i*71 + 33);
-        for (unsigned width = 1; width <= 36; ++width) {
+        for (unsigned width = 1; width <= 512; ++width) {
             memset(dst, 0xcd, sizeof dst);
-            iris::Picture from{160, {1,79,1}, {81,79,1}, depth == 2};
-            iris::Picture to{120, {3,55,1}, {61,55,1}, false, true};
+            iris::Picture from{2112, {1,1055,1}, {1057,1055,1}, depth == 2};
+            iris::Picture to{1440, {3,703,1}, {717,703,1}, false, true};
             assert(iris::copyPicture(width, 1, from, src, to, dst));
             for (unsigned plane = 0; plane < 2; ++plane) {
                 const unsigned n = plane ? (width + 1) & ~1u : width;
-                const auto *in = src + (plane ? 81 : 1);
-                const auto *output = dst + (plane ? 61 : 3);
+                const auto *in = src + (plane ? 1057 : 1);
+                const auto *output = dst + (plane ? 717 : 3);
                 for (unsigned x = 0; x < n; x += 3) {
                     uint32_t actual, expected = 0;
                     for (unsigned j = x; j < n && j < x + 3; ++j) {

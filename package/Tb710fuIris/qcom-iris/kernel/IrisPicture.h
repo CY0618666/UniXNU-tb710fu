@@ -24,7 +24,7 @@ inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
 // The VPU mapping is expensive to read component by component. Load
 // three groups of four samples, then store four packed words. Fixed
 // size copies keep unaligned rows safe and never cross the active edge.
-template<class T> inline void packTwelve(const uint8_t *src, uint8_t *dst) {
+template<class T> __attribute__((always_inline)) inline void packTwelve(const uint8_t *src, uint8_t *dst) {
     constexpr unsigned step = sizeof(T) * 2;
     T a, b, c;
     __builtin_memcpy(&a, src, sizeof a);
@@ -112,6 +112,16 @@ inline bool copyPicture(uint32_t width, uint32_t height,
                 };
                 uint64_t x = 0;
                 if (src.p010) {
+                    // Four packs fill one 64-byte output line. Keep the
+                    // streaming read hint within the active P010 row.
+                    for (; x + 144 <= samples; x += 48, q += 64) {
+                        const auto *block = p + 2*x;
+                        __builtin_prefetch(block + 256, 0, 0);
+                        packTwelve<uint64_t>(block, q);
+                        packTwelve<uint64_t>(block + 24, q + 16);
+                        packTwelve<uint64_t>(block + 48, q + 32);
+                        packTwelve<uint64_t>(block + 72, q + 48);
+                    }
                     for (; x + 12 <= samples; x += 12, q += 16) packTwelve<uint64_t>(p + 2*x, q);
                 } else {
                     for (; x + 12 <= samples; x += 12, q += 16) packTwelve<uint32_t>(p + x, q);
