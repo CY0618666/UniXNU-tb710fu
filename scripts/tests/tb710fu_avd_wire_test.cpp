@@ -7,17 +7,19 @@ using namespace avd26;
 
 int main() {
     uint8_t map[48] = {42}, reply[176] = {}, unmap[184] = {};
-    reply[0x98] = 9;
     SurfaceRecord record;
+    reply[0x98] = 9;
+    assert(!record.bind({map,48},{reply,176}));
+    reply[0x98] = 42;
     assert(record.bind({map, sizeof map}, {reply, sizeof reply}));
     assert(!record.bind({map, sizeof map}, {reply, sizeof reply}));
-    assert(record.surfaceId == 42 && record.key == 9);
+    assert(record.surfaceId == 42 && record.key == 42);
     memcpy(unmap, reply, sizeof reply);
     unmap[176] = 1; // Unmap adds a trailer.
 
     uint8_t command[2888] = {};
     command[0x12c] = 34;
-    command[0x128] = command[0x150] = 9;
+    command[0x128] = command[0x150] = 42;
     command[0x154] = 10;
     command[0x158] = 1;
     command[0x14c] = 2;
@@ -32,13 +34,16 @@ int main() {
     assert(!frame.pair(2, a, b));
     command[0x158] = 0;
     assert(submission({command, sizeof command}, frame) && !record.selectedBy(frame));
-    command[0x128] = command[0x154] = 9;
+    command[0x128] = command[0x154] = 42;
     assert(submission({command, sizeof command}, frame) && record.selectedBy(frame));
 
     Event completion;
     uint64_t args[] = {0, 23, 0, 2, 14, 7};
     assert(event(0, args, 6, completion));
     assert(sameSlot(frame, completion) && completion.value == 23 && completion.extra[2] == 14);
+    args[2] = uint64_t(-9);
+    assert(event(0,args,6,completion) && completion.status() == -9 && completion.slot() == 2);
+    args[2] = 0;
     args[3] = 3;
     assert(event(0, args, 6, completion) && !sameSlot(frame, completion));
     args[0] = 1;

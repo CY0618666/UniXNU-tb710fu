@@ -7,14 +7,32 @@ namespace avd26 {
 // connection needs a fresh object and an independent event source.
 enum class Codec : uint32_t { AVC = 1, HEVC = 2 };
 
-struct CreateReply {
+// View after the plugin has enriched the 200-byte reply by querying
+// the user parser. Raw selector-0 output has no sequence dimensions.
+struct ParsedSession {
     uint32_t deviceType, parameter22;
+    uint32_t poolBase, width, height, layers, ctbSize;
+    uint8_t separatePlane, chromaFormat, lumaDepthMinus8, chromaDepthMinus8;
+    uint8_t maxDpb, videoRange, onDemand;
 
-    static bool read(Bytes reply, CreateReply &out) {
+    static bool read(Bytes reply, ParsedSession &out) {
         out = {};
         if (!reply.data || reply.size != shape(Method::Create).outputBytes) return false;
-        out = {word(reply.data + 0x40), word(reply.data + 0x44)};
+        const auto *p = reply.data;
+        out = {word(p + 0x40), word(p + 0x44), word(p), word(p + 0x48), word(p + 0x4c),
+               word(p + 0xb0), word(p + 0x60), p[0x66], p[0x68], p[0x69], p[0x6a],
+               p[0x6b], p[0xa2], p[0xc4]};
         return true;
+    }
+
+    // Restrict replay to the ordinary single-view path. This is a
+    // necessary condition, not a way to manufacture a device profile.
+    bool supportsReplay(Codec codec) const {
+        if (!deviceType || width < 64 || height < 64 || onDemand || layers > 1) return false;
+        if (codec == Codec::AVC) return deviceType >= 13 && width <= 4096 && height <= 4096;
+        return codec == Codec::HEVC && !separatePlane && chromaFormat == 1 &&
+               lumaDepthMinus8 == chromaDepthMinus8 && (lumaDepthMinus8 == 0 || lumaDepthMinus8 == 2) &&
+               (ctbSize == 16 || ctbSize == 32 || ctbSize == 64);
     }
 };
 
@@ -75,12 +93,13 @@ public:
     // caller until the first successful submit. Codec comes from the
     // call site, not from the device type or the low byte of the reply.
     bool create(Bytes request, Bytes reply, Bytes parameters, Codec codec, uint32_t height) {
-        CreateReply parsed{};
+        ParsedSession parsed{};
         Configuration config{};
-        if (phase != Phase::New || !CreateReply::read(reply, parsed) ||
+        if (!registered || phase != Phase::New || !ParsedSession::read(reply, parsed) ||
             !configuration(request, parameters, config) ||
-            (codec != Codec::AVC && codec != Codec::HEVC) || !parsed.deviceType ||
-            (codec == Codec::AVC && parsed.deviceType < 13) ||
+            !parsed.supportsReplay(codec) || config.width < 96 || height < 96 ||
+            (codec == Codec::AVC && (config.width > 4096 || height > 4096)) ||
+            uint64_t(config.width) * height > 4096ull * 2176 ||
             !height || height > UINT32_MAX - 15 ||
             ((height + 15u) & ~15u) != config.codedHeight) return false;
         cfg = config;
@@ -91,7 +110,7 @@ public:
     }
 
     bool receiver(Bytes request, const uint64_t *refs, uint32_t count) {
-        if (registered || phase == Phase::Closed || phase == Phase::Draining ||
+        if (registered || phase != Phase::New ||
             !registration(request, refs, count)) return false;
         registered = true;
         return true;

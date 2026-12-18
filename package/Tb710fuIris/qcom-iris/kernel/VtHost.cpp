@@ -51,6 +51,8 @@
 #include "IrisMedia.h"
 #include "IrisAccessUnit.h"
 #include "IrisPicture.h"
+#include "AvdQueue.h"
+#include "AvdFrames.h"
 #include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
 
@@ -389,6 +391,7 @@ struct Session {
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
     Event events[64];
     unsigned eventHead = 0, eventTail = 0;
+    bool eventOverflow = false;
     bool stopping = false, workerRunning = false;
     // The device session let go while VideoToolbox's lives on (workerMain): the dsta that started it, to start it again with.
     bool idleClosed = false, finished = false;
@@ -482,10 +485,21 @@ struct Client {
 IOLock *gTableLock;
 Session *gTable[32];
 
-void registerSession(Session *s) {
+bool ensureSessionTable() {
+    if (!gTableLock) {
+        IOLock *lock = IOLockAlloc();
+        if (!lock) return false;
+        if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
+    }
+    return true;
+}
+
+bool registerSession(Session *s) {
+    bool added = false;
     IOLockLock(gTableLock);
-    for (Session *&slot : gTable) if (!slot) { slot = s; break; }
+    for (Session *&slot : gTable) if (!slot) { slot = s; added = true; break; }
     IOLockUnlock(gTableLock);
+    return added;
 }
 void unregisterSession(Session *s) {
     IOLockLock(gTableLock);
@@ -514,6 +528,7 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
         if (!s || !s->open || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
         if (s->eventHead - s->eventTail < 64) s->events[s->eventHead++ % 64] = e;
+        else s->eventOverflow = true;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->events, false);
     }
@@ -852,7 +867,7 @@ bool setUpDirect(Session *s) {
 }
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
-bool setUpCapture(Session *s) {
+bool setUpCapture(Session *s, bool allowDirect = true) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
     int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
@@ -869,7 +884,7 @@ bool setUpCapture(Session *s) {
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: the rest never queued, never given memory.
     s->captureCount = request[0] < CaptureInFlight ? request[0] : CaptureInFlight;
-    const bool direct = setUpDirect(s);
+    const bool direct = allowDirect && setUpDirect(s);
     for (unsigned i = 0; i < s->captureCount; ++i) {
         if (!direct && !mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return false;
         V4l2Buffer b = {};
@@ -2058,7 +2073,7 @@ int prepareEncoder(Session *s) {
     int r = iris_media_open(s->device, &s->v4l2);
     if (r) { failed(90, r); return -12911; }
     s->open = true;
-    registerSession(s);
+    if (!registerSession(s)) { closeDevice(s); return -12904; }
     s->fast = true;
     uint32_t subscription[8] = {EventEos, 0, 0, 0, 0, 0, 0, 0};
     ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
@@ -2526,6 +2541,41 @@ bool makeRoom(Session *self, bool force = false) {
 
 // `fresh`: a dsta's (a device refusal then makes room by force, once); not a session started again after it was let go, which
 // would take the device from another as often as both get a sync sample.
+// Both transports use the same decoder configuration and prepared OUTPUT buffers.
+// The caller closes the device on any partial setup failure.
+int prepareDecoderOutput(Session *s, uint32_t format) {
+    uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
+    int r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
+    if (r) failed(2, r);
+    subscription[0] = EventEos;
+    ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
+    V4l2Format f = {};
+    f.type = TypeOutputMplane;
+    f.width = s->width;
+    f.height = s->height;
+    f.pixelformat = format;   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC' (little endian)
+    f.num_planes = 1;
+    f.planes[0].sizeimage = OutputBytes;
+    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
+    if (r) { failed(3, r); return -12911; }
+    // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
+    // EINVAL: display order, every dfrm answered at once as before).
+    // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
+    int order = 1;
+    PE_parse_boot_argn("vt-order", &order, sizeof order);
+    uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
+    s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
+    control[0] = CidDecDisplayDelay;
+    control[1] = 0;
+    if (s->decodeOrder) s->decodeOrder = !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
+    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
+    if (r || request[0] < OutputBuffers) { failed(4, r ? r : int32_t(request[0])); return -12904; }
+    for (unsigned i = 0; i < OutputBuffers; ++i)
+        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return -12904;
+    return 0;
+}
+
 int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     Param fds;
     ImageDescription d;
@@ -2551,38 +2601,11 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     // A session that does not start lets its device session go at once (VideoToolbox decodes in software then; held, it was a
     // device session no one would close until the dinv).
     auto refuse = [s](int error) { closeDevice(s); return error; };
-    registerSession(s);
+    if (!registerSession(s)) return refuse(-12904);
     s->fast = true;
     if (!decodableSize(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"))) { teardown(s); return -12910; }
-    uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
-    r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-    if (r) failed(2, r);
-    subscription[0] = EventEos;
-    ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-    V4l2Format f = {};
-    f.type = TypeOutputMplane;
-    f.width = d.width;
-    f.height = d.height;
-    f.pixelformat = d.codec == cc("avc1") ? cc("462H") : cc("CVEH");   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC' (little endian)
-    f.num_planes = 1;
-    f.planes[0].sizeimage = OutputBytes;
-    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-    if (r) { failed(3, r); return refuse(-12911); }
-    // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
-    // EINVAL: display order, every dfrm answered at once as before).
-    // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
-    int order = 1;
-    PE_parse_boot_argn("vt-order", &order, sizeof order);
-    uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
-    s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
-    control[0] = CidDecDisplayDelay;
-    control[1] = 0;
-    if (s->decodeOrder) s->decodeOrder = !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
-    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
-    if (r || request[0] < OutputBuffers) { failed(4, r ? r : int32_t(request[0])); return refuse(-12904); }
-    for (unsigned i = 0; i < OutputBuffers; ++i)
-        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
+    r = prepareDecoderOutput(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"));
+    if (r) return refuse(r);
     uint32_t type = TypeOutputMplane;
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) {
@@ -2772,16 +2795,16 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
 
 }  // namespace
 
+#include "AvdQueue.inc"
+#include "AvdSurface.inc"
+
 extern "C" {
 
 // Whether the board has a media decoder or encoder: the transport publishes Apple's driver only then.
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
-    if (!gTableLock) {
-        IOLock *lock = IOLockAlloc();
-        if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
-    }
+    if (!ensureSessionTable()) return nullptr;
     if (!gSgLock) {
         IOLock *lock = IOLockAlloc();
         if (!OSCompareAndSwapPtr(nullptr, lock, &gSgLock)) IOLockFree(lock);

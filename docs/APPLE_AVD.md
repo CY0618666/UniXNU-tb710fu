@@ -1,7 +1,8 @@
 # PL210 AppleAVD interoperability notes
 
-Offline only. None of these headers are linked into the running kernel. There is no
-AppleAVD service, user client, DMA submission or asynchronous sender here.
+PL212 is an experimental kernel backend. The running kernel has not been
+updated. The AppleAVD service and user-client dispatcher are absent.
+The new queue and notification functions have no live caller yet.
 
 ## Evidence boundary
 
@@ -9,7 +10,8 @@ Static inspection of the AppleVideoDecoder bundle executable on macOS 27.3
 26C5035r, SHA-256
 `a1e6841a93ce1c79fc8603972cdf4ac532afc6109893faf66b7d811699108759`.
 The call sizes agree between arm64e and arm64e.x1. Locations below refer
-to arm64e. No successful AppleAVD driver exchange was captured.
+to arm64e. No successful AppleAVD driver exchange was captured. The PL212 section
+below supersedes earlier inferences with driver-side evidence.
 
 * The selector sizes in AvdWire.h are input sizes and requested reply
   capacities. They do not specify the contents of successful replies.
@@ -32,7 +34,7 @@ to arm64e. No successful AppleAVD driver exchange was captured.
 * The receiver at 0x121d4c checks six arguments. Kind 0 reaches the
   frame path, kind 1 has another handler. Replay assumes arguments 1,
   2 and 3 are sequence, status and slot. It requires the full sequence
-  to match in addition to the low four bits. This is a hypothesis.
+  to match in addition to the low four bits. PL212 confirmed this ordering.
 
 ## Offline checks
 
@@ -41,7 +43,7 @@ Run from the repository root with a host C++17 compiler and assertions enabled.
 ```sh
 set -eu
 tmp=$(mktemp -d)
-for f in avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
+for f in avd_create avd_frames avd_replay avd_wire avd_transfer iris_access_unit iris_picture; do
     clang++ -std=c++17 -Wall -Wextra -Werror -Ipackage/Tb710fuIris/qcom-iris/kernel \
         "scripts/tests/tb710fu_${f}_test.cpp" -o "$tmp/$f"
     "$tmp/$f"
@@ -49,7 +51,7 @@ done
 ```
 
 The caller serializes Transfer, owns memory and supplies verified layouts.
-Use a fresh connection after draining callbacks. Never use the opaque token
+Use a fresh connection after draining callbacks. Never use the ID
 at map reply +0x98 as authority to access an IOSurface. Replay handles
 linear NV12/P010 and success events only. The 16 bindings are a test limit.
 
@@ -61,7 +63,7 @@ Neither check exercised Safari or Iris hardware.
 
 ## Before a device build
 
-Verify creation reply semantics and the plugin's selected codec path.
+Verify the remaining profile fields and the plugin's selected codec path.
 Establish actual sample boundaries and output ownership, including planes,
 synchronization and lifetime. Implement queueing, error delivery, drain,
 cancellation and teardown with the receiver registered. Verify the mapping
@@ -104,3 +106,76 @@ events. This checks compressed input and lifecycle only. On the tablet
 IORegistry contained AppleVideoToolboxParavirtualizationDriver and no
 AppleAVD instance. There is no live capture of Create replies, surface
 handoff or a successful callback against which to validate this model.
+
+## PL212 driver cross-check and Iris transport
+
+Inspected the matching 26C5035r decompressed kernel collection from the
+local UniXNU build cache. Its SHA-256 is
+`d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9`.
+Evidence comes from the AppleAVDUserClient methods in that build and
+from the plugin described above. No driver binaries, disassembly or
+device data belong in the repository.
+
+### Creation order and field ownership
+
+* setCallback must precede createDecoder. The first takes the callback
+  and context from the 16-byte structure. XNU supplies the wake port
+  and flags in asyncReference[0] by the time dispatch runs. Receiver
+  owns the reference until successful transfer to a queue. Exactly one
+  release is due even if creation fails.
+* createSharedBuffer and createDecoderHelper_UserParser place three
+  task mappings at +0x10, +0x18 and +0x28. Their logical sizes are
+  16 x 0xe50, 252 and 60 bytes. The client clears its slot before
+  preparing a command. The kernel side retains its mappings to close.
+  The queue only accepts the creating task for surface lookup.
+* +0x38 is the VP instruction FIFO entry size, +0x40 the device type,
+  +0x44 a parser setting, +0xb4 the device count and +0xb8 a flag.
+  The FIFO requirement depends on the decoder backend and resolution.
+  No Apple device type or synthetic test profile is selected at runtime.
+* At 0xe42c4, 0xe42e8 and 0xe4330 the **plugin** passes the reply
+  base, +0x48 and +0xb0 to parser queries after the IOConnect call.
+  Do not require populated sequence dimensions in raw kernel output.
+  ParsedSession checks only the enriched view. Both AVC and HEVC
+  reject parsed dimensions below 64. The Iris replay now uses 128x96.
+  The profile test's 13 is a branch boundary, not a device selection.
+* On the direct IOSurface path allocateKernelMemoryInternal echoes the
+  surface ID at +0x98, map type at +0xa8 and memory type at +0xac.
+  Treat all other driver internals as opaque. Never export a kernel
+  pointer or substitute a user-supplied address for an authorized lookup.
+  Mapping IDs alone are insufficient to pin or identify DMA memory.
+
+### Completion and shutdown
+
+processFrameDone uses a six-word normal event. The words are zero,
+frame number, sign-extended decode status, frame number modulo 16,
+presence of profiling data, and zero. The current sender implements
+successful non-profiled frames. It uses finite Mach queueing and returns
+a terminal failure on delivery error. The extra event kinds and failure
+paths must be resolved before publication. The frame response slot
+also carries reference-release lists. setReleaseBufferIndexToResponseBuffer
+uses counts at +2/+3 and 32 byte-sized indices per list beginning at +4.
+
+VtHost shares its mediaSink and OUTPUT setup with the experimental queue.
+Only an owned capture event can deliver a frame. OUTPUT completion only
+frees its input. The queue matches reordering with a nonzero Iris timestamp,
+copies after cache synchronization, flushes the destination before sending
+and closes the temporary IOSurface client. It never calls a user pointer.
+The serialized owner must call pump and join before close. STOP waits
+for capture setup, LAST is not requeued, and EOS requires no pending
+frames. The five-second progress timeout is an experimental choice.
+
+### Verification limits
+
+The host UniXNU cross compiler produced an arm64e VtHost object using
+the board patch series and exported XNU headers. This is neither a
+prelinked kernel nor a hardware run. The seven standalone tests above
+ran with ASan and UBSan. A local harness exercised the queue with
+synthetic IOKit, IOSurface, Iris events and notifications. The compressed
+bytes handed off matched host FFmpeg frame hashes for 360 frames after
+decoding. These checks cannot verify device coherency or actual callbacks.
+
+The required next integration work is a validated device/profile
+negotiation, map and unmap replies for the unprotected coded and output
+buffers, response-list retirement, asynchronous error semantics and
+a connection owner dispatching selectors and running the worker.
+Do not enable the service while those contracts are incomplete.

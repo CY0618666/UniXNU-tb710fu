@@ -73,7 +73,7 @@ public:
 
     bool submit(Bytes request, uint32_t width, uint32_t height) {
         Submission frame{};
-        if (!submission(request, frame) || slots[frame.slot()].key) return false;
+        if (!submission(request, frame) || frame.status || slots[frame.slot()].key) return false;
         auto *b = find(frame.selected);
         if (!b || !b->record.selectedBy(frame) || pending(frame.selected) ||
             !b->layout.fits(width, height)) return false;

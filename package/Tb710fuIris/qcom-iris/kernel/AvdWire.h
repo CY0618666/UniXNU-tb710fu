@@ -68,7 +68,7 @@ struct Submission {
     uint32_t selected, primary, alternate;
     bool usePrimary;
     uint32_t sequence;
-    uint32_t sampleBytes;
+    uint32_t sampleBytes, status;
     uint32_t slot() const { return sequence & 15; }
     bool pair(uint32_t index, uint32_t &a, uint32_t &b) const {
         if (index >= count || index >= 256 || !first || !second) return false;
@@ -85,7 +85,7 @@ inline bool submission(Bytes input, Submission &result) {
     if (count > 256) return false;
     const auto *p = input.data;
     result = {count, p + 0x164, p + 0x564, word(p + 0x128), word(p + 0x150),
-              word(p + 0x154), (p[0x158] & 1) != 0, word(p + 0x12c), word(p + 0x160)};
+              word(p + 0x154), (p[0x158] & 1) != 0, word(p + 0x12c), word(p + 0x160), word(p + 0x130)};
     return true;
 }
 
@@ -110,7 +110,10 @@ struct SurfaceRecord {
         // Zero identifies ordinary allocations, all ones identifies coded data.
         const uint32_t id = word(request.data);
         const uint32_t token = word(reply.data + 0x98);
-        if (!id || id == UINT32_MAX || !token) return false;
+        // Direct IOSurface allocations echo ID, map type and memory type.
+        if (!id || id == UINT32_MAX || token != id ||
+            word(reply.data + 0xa8) != word(request.data + 20) ||
+            word(reply.data + 0xac) != word(request.data + 16)) return false;
         __builtin_memcpy(descriptor, reply.data, sizeof descriptor);
         surfaceId = id;
         key = token;
@@ -118,7 +121,7 @@ struct SurfaceRecord {
     }
 
     bool selectedBy(const Submission &s) const {
-        return surfaceId && key && key == s.selected &&
+        return surfaceId && key == surfaceId && key == s.selected &&
                s.selected == (s.usePrimary ? s.primary : s.alternate);
     }
 
@@ -167,6 +170,10 @@ struct Event {
     uint32_t kind = UINT32_MAX;
     uint32_t value = 0;
     uint64_t extra[3] = {};
+    // processFrameDone sign-extends the decode result into argument 2.
+    int32_t status() const { return int32_t(uint32_t(extra[0])); }
+    uint64_t slot() const { return extra[1]; }
+    bool profiled() const { return extra[2] != 0; }
 };
 
 inline bool event(int32_t status, const uint64_t *args, uint32_t count, Event &result) {

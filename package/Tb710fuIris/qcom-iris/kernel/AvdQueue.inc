@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included in VtHost.cpp to share its device sink, table and V4L2 setup.
+// No instance is published. The compatibility dispatcher still needs a
+// validated Create reply and an authoritative surface owner.
+namespace avd26 {
+
+// Access IOKit's protected static notification API without instantiating
+// another IOUserClient. Never interpret a user callback as kernel code.
+class Notification : public IOUserClient {
+public:
+    static void configure(OSAsyncReference64 &ref, IOExternalMethodArguments &args, const uint8_t *in) {
+        // XNU already set reference[0], including the 64-bit task flag.
+        ref[0] = args.asyncReference[0];
+        const uint64_t fn = word(in) | uint64_t(word(in + 4)) << 32;
+        const uint64_t ctx = word(in + 8) | uint64_t(word(in + 12)) << 32;
+        setAsyncReference64(ref, args.asyncWakePort, fn, ctx);
+    }
+
+    static IOReturn send(OSAsyncReference64 &ref, const Frames::Frame &frame) {
+        io_user_reference_t args[6];
+        frame.arguments(args);
+        return sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+    }
+};
+
+#include "AvdRegions.inc"
+
+struct Queue {
+    Regions regions;
+    task_t owner = {};  // borrowed from the owning user client until closeQueue
+    Session session;
+    OSAsyncReference64 ref = {};
+    Frames frames;
+    struct Target {
+        IOMemoryDescriptor *memory;
+        iris::Picture layout;
+        IOUserClient *surfaceClient;
+    } targets[16] = {};
+    uint64_t progressAt = 0;
+    bool hevc = false, first = true, draining = false, failed = false, eos = false;
+};
+
+static void releaseTarget(Queue::Target &target) {
+    OSSafeReleaseNULL(target.memory);
+    if (target.surfaceClient) {
+        target.surfaceClient->clientClose();
+        OSSafeReleaseNULL(target.surfaceClient);
+    }
+}
+
+void closeQueue(Queue *q) {
+    if (!q) return;
+    auto *s = &q->session;
+    closeDevice(s);
+    for (auto &target : q->targets) releaseTarget(target);
+    if (q->ref[0]) IOUserClient::releaseAsyncReference64(q->ref);
+    if (s->lock) IOLockFree(s->lock);
+    delete q;
+}
+
+Queue *openQueue(Receiver &receiver, const Configuration &config, uint32_t height, Codec codec) {
+    if (!receiver.ref[0] || config.width < 96 || height < 96 || uint64_t(config.width) * height > 4096ull * 2176 ||
+        config.codedHeight != ((height + 15u) & ~15u) ||
+        (codec != Codec::AVC && codec != Codec::HEVC) ||
+        (config.lengthBytes != 1 && config.lengthBytes != 2 && config.lengthBytes != 4) ||
+        !ensureSessionTable()) return nullptr;
+    auto *q = new Queue();
+    if (!q) return nullptr;
+    auto *s = &q->session;
+    auto fail = [q]() -> Queue * { closeQueue(q); return nullptr; };
+    q->hevc = codec == Codec::HEVC;
+    s->width = config.width;
+    s->height = height;
+    s->nalLength = config.lengthBytes;
+    iris::AccessUnit prefix(q->hevc, s->parameterSets, sizeof s->parameterSets);
+    if (!prefix.appendSample(config.parameters.data, config.parameters.size, s->nalLength))
+        return fail();
+    s->parameterSetsSize = prefix.size();
+    s->lock = IOLockAlloc();
+    s->device = decoderDevice();
+    if (!s->lock || s->device == ~0u || iris_media_open(s->device, &s->v4l2)) return fail();
+    s->open = true;
+    // No VT worker or guest requests. The queue's serialized owner drains
+    // this session's ring, so makeRoom must never select it for eviction.
+    const uint32_t format = q->hevc ? cc("CVEH") : cc("462H");
+    if (!registerSession(s) || !decodableSize(s, format) ||
+        prepareDecoderOutput(s, format) || !s->decodeOrder) return fail();
+    uint32_t type = TypeOutputMplane;
+    if (ioctl(s, IocStreamon, &type, sizeof type, 0)) return fail();
+    s->outputStreaming = true;
+    memcpy(q->ref, receiver.ref, sizeof q->ref);
+    bzero(receiver.ref, sizeof receiver.ref);
+    return q;
+}
+
+Receiver::~Receiver() {
+    if (ref[0]) IOUserClient::releaseAsyncReference64(ref);
+}
+
+IOReturn Receiver::attach(IOExternalMethodArguments &args) {
+    if (ref[0] || args.selector != uint32_t(Method::Receiver) ||
+        !args.asyncWakePort || !args.asyncReference || args.asyncReferenceCount != 8 ||
+        !args.asyncReference[0] || args.scalarInputCount || args.scalarOutputCount ||
+        !args.structureInput || args.structureInputSize != 16 ||
+        !args.structureOutput || args.structureOutputSize != 4) return kIOReturnBadArgument;
+    const auto *in = static_cast<const uint8_t *>(args.structureInput);
+    for (unsigned i = 1; i < 8; ++i) if (args.asyncReference[i]) return kIOReturnBadArgument;
+    if (!(word(in) | word(in + 4)) || !(word(in + 8) | word(in + 12))) return kIOReturnBadArgument;
+    Notification::configure(ref, args, in);
+    bzero(args.structureOutput, 4);
+    return kIOReturnSuccess;
+}
+
+bool prepareReply(Queue *q, task_t owner, Bytes request, const UserParserProfile &profile,
+                  uint8_t *out, unsigned size) {
+    if (!q || !q->first || q->failed || q->draining || !request.matches(Method::Create) ||
+        word(request.data) != q->session.width ||
+        word(request.data + 4) != ((q->session.height + 15u) & ~15u) ||
+        word(request.data + 12) != q->session.nalLength) return false;
+    if (!q->regions.create(owner, request, profile, out, size)) return false;
+    q->owner = owner;
+    return true;
+}
+
+static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, const SurfaceRecord &surface,
+                 Bytes lookup, IOMemoryDescriptor *destination) {
+    if (!q || q->failed || q->draining || !q->ref[0] || !q->regions.ring.map) return kIOReturnNotReady;
+    Session *s = &q->session;
+    Submission frame{};
+    iris::Picture layout{};
+    const auto sample = coded.sample(command);
+    if (!sample.data || !submission(command, frame) || frame.status || !destination ||
+        !lookupLayout(lookup, surface.surfaceId, s->width, s->height, layout) ||
+        destination->getLength() != layout.bytes || !surface.selectedBy(frame))
+        return kIOReturnBadArgument;
+    for (const auto &t : q->targets) if (t.memory == destination) return kIOReturnBusy;
+    unsigned i = 0;
+    while (i < OutputBuffers && s->output[i].queued) ++i;
+    if (i == OutputBuffers) return kIOReturnBusy;
+    auto &out = s->output[i];
+    const uint32_t prefix = q->first ? s->parameterSetsSize : 0;
+    if (!out.bytes || out.length > UINT32_MAX || prefix >= out.length) return kIOReturnNoSpace;
+    iris::AccessUnit au(q->hevc, out.bytes + prefix, uint32_t(out.length) - prefix);
+    if (!au.appendSample(sample.data, sample.size, s->nalLength)) return kIOReturnBadArgument;
+    if (prefix) memcpy(out.bytes, s->parameterSets, prefix);
+    const auto tag = q->frames.reserve(frame, surface);
+    if (!tag) return kIOReturnBusy;
+    V4l2Buffer b = {};
+    b.type = TypeOutputMplane;
+    b.index = i;
+    b.sec = tag;
+    b.plane.bytesused = prefix + au.size();
+    if (queueBuffer(s, b, out)) {
+        q->frames.retire(tag);
+        q->failed = true;
+        return kIOReturnIOError;
+    }
+    if (!q->progressAt) q->progressAt = mach_absolute_time();
+    destination->retain();
+    q->targets[frame.slot()] = {destination, layout, nullptr};
+    out.queued = true;
+    q->first = false;
+    return kIOReturnSuccess;
+}
+
+static bool deliver(Queue *q, const ::Event &e) {
+    Session *s = &q->session;
+    const auto *frame = q->frames.find(e.sec);
+    auto &src = s->capture[e.index];
+    if (!frame || !src.buffer || !src.bytes || e.bytesused > src.length) return false;
+    auto &target = q->targets[frame->slot()];
+    auto *memory = target.memory;
+    const uint64_t stride = s->captureStride, rows = s->captureHeight;
+    const iris::Picture layout{src.length, {0, stride, rows},
+                               {stride * rows, stride, (rows + 1) / 2}, s->captureP010};
+    if (!memory || src.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, src.length) ||
+        memory->prepare() != kIOReturnSuccess) return false;
+    auto *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    auto *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
+    const bool copied = dst && map->getLength() >= target.layout.bytes &&
+                        iris::copyPicture(s->width, s->height, layout, src.bytes, target.layout, dst) &&
+                        !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, target.layout.bytes);
+    OSSafeReleaseNULL(map);
+    const auto result = memory->complete();
+    if (!copied || result || Notification::send(q->ref, *frame)) return false;
+    releaseTarget(target);
+    return q->frames.retire(e.sec);
+}
+
+Step pump(Queue *q) {
+    if (!q || q->failed) return Step::Failed;
+    if (q->eos) return Step::Drained;
+    auto fail = [q]() { q->failed = true; return Step::Failed; };
+    Session *s = &q->session;
+    IOLockLock(s->lock);
+    const bool overflow = s->eventOverflow;
+    const bool ready = s->eventTail != s->eventHead;
+    ::Event e{};
+    if (ready) e = s->events[s->eventTail++ % 64];
+    IOLockUnlock(s->lock);
+    if (overflow) return fail();
+    if (!ready) {
+        if (q->progressAt) {
+            uint64_t timeout;
+            nanoseconds_to_absolutetime(5000000000ull, &timeout);
+            if (mach_absolute_time() - q->progressAt >= timeout) return fail();
+        }
+        return Step::Idle;
+    }
+    if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
+        if (s->captureStreaming || !setUpCapture(s, false)) return fail();
+        if (q->draining && decoderCommand(s, DecCmdStop)) return fail();
+        q->progressAt = mach_absolute_time();
+        return Step::Progress;
+    }
+    if (e.kind == MediaEvtEvent && e.type == EventEos) {
+        if (!q->draining || !q->frames.idle()) return fail();
+        q->eos = true;
+        return Step::Drained;
+    }
+    if (e.kind != MediaEvtDqbuf || (e.flags & BufFlagError)) return fail();
+    if (e.type == TypeOutputMplane) {
+        if (e.index >= OutputBuffers || !s->output[e.index].queued) return fail();
+        s->output[e.index].queued = false;
+        return Step::Progress;
+    }
+    if (e.type != TypeCaptureMplane || e.index >= s->captureCount ||
+        !s->capture[e.index].queued) return fail();
+    s->capture[e.index].queued = false;
+    if (e.bytesused) {
+        if (!deliver(q, e)) return fail();
+        q->progressAt = q->frames.idle() && !q->draining ? 0 : mach_absolute_time();
+    }
+    if (e.flags & BufFlagLast) {
+        // Iris emits EOS after LAST. Do not recycle LAST or notify twice.
+        if (!q->draining) return fail();
+    } else {
+        requeueCapture(s, e.index);
+        if (!s->capture[e.index].queued) return fail();
+    }
+    return e.bytesused ? Step::Delivered : Step::Progress;
+}
+
+bool drain(Queue *q) {
+    if (!q || q->failed || q->draining) return false;
+    q->draining = true;
+    if (q->first) {
+        q->eos = true;
+        return true;
+    }
+    // A short stream may finish before its first source change. Iris
+    // accepts STOP only after both queues have reached STREAMON.
+    q->progressAt = mach_absolute_time();
+    if (q->session.captureStreaming && decoderCommand(&q->session, DecCmdStop)) {
+        q->failed = true;
+        return false;
+    }
+    return true;
+}
+}
