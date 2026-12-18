@@ -268,6 +268,8 @@ IOUserClient *processSurfaceClient(int pid) {
     return found;
 }
 
+#include "IrisSurfacePort.inc"
+
 bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr) {
     uint8_t *result = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
     if (!result) return false;
@@ -275,15 +277,9 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
     if (holder) {
         // A surface this process was given: a send right to it made by the client that holds it, in the process (whose thread
         // this is), and looked up through that, as IOSurfaceLookupFromMachPort does; the right is the process's to drop.
-        const uint64_t create[2] = {id, 0};
-        uint64_t port = 0;
-        status = surfaceMethod(holder, SurfaceCreatePort, create, 2, &port, 1, nullptr, 0);
-        if (status == kIOReturnSuccess) {
-            status = surfaceMethod(client, SurfaceLookupFromPort, &port, 1, nullptr, 0, result, LockResultBytes);
-            mach_port_deallocate(get_task_ipcspace(current_task()), mach_port_name_t(port));
-        } else {
-            failed(42, status);
-        }
+        bool exported;
+        status = importSurface(client, holder, id, result, exported);
+        if (!exported) failed(42, status);
     } else {
         const uint64_t input = id;
         status = surfaceMethod(client, SurfaceLookup, &input, 1, nullptr, 0, result, LockResultBytes);

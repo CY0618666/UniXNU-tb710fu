@@ -54,13 +54,21 @@ int failures = 0;
 int sends = 0, releases = 0, flushes = 0, sendErr = 0;
 uint64_t lastSeq;
 int clients = 0;
+int holderRefs = 0, portRefs = 0, imported = 0, shareMode = 0;
 struct IOUserClient {
+    bool holder = false;
     bool closed = false;
     void clientClose() {
         assert(!closed);
         closed = true;
     }
     void release() {
+        if (holder) {
+            assert(!closed && holderRefs == 1);
+            --holderRefs;
+            delete this;
+            return;
+        }
         assert(closed && clients > 0);
         --clients;
         delete this;
@@ -290,18 +298,50 @@ uint64_t now = 1;
 uint64_t mach_absolute_time() { return now; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
 #include "AvdQueue.inc"
-constexpr unsigned LockResultBytes = 0xc68, SurfaceLookup = 4;
+constexpr unsigned LockResultBytes = 0xc68, SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23;
+using mach_port_name_t = unsigned;
+int proc_selfpid() { return 55; }
+int get_task_ipcspace(int owner) { assert(owner == 21); return 45; }
+void mach_port_deallocate(int space, unsigned port) {
+    assert(portRefs == 1 && space == 45 && port == 47);
+    --portRefs;
+}
+IOUserClient *processSurfaceClient(int pid) {
+    assert(pid == 55 && !holderRefs && shareMode);
+    if (shareMode == 1) return nullptr;
+    ++holderRefs;
+    auto *holder = new IOUserClient();
+    holder->holder = true;
+    return holder;
+}
 IOUserClient *openSurfaceClient(int owner) {
     assert(owner == 21);
     ++clients;
     return new IOUserClient();
 }
-int surfaceMethod(IOUserClient *c, unsigned selector, const uint64_t *id, int count, void *, int, void *data,
+int surfaceMethod(IOUserClient *c, unsigned selector, const uint64_t *id, int count, uint64_t *port, int outputs, void *data,
                   unsigned size) {
-    assert(!c->closed && selector == 4 && count == 1 && *id == lookupReply[0x18] && size == LockResultBytes);
+    assert(!c->closed);
+    if (selector == SurfaceCreatePort) {
+        assert(c->holder && count == 2 && *id == 7 && !id[1] && outputs == 1 && !size && !portRefs);
+        if (shareMode == 2) return kIOReturnNotPermitted;
+        ++portRefs;
+        *port = 47;
+        return 0;
+    }
+    assert(!c->holder && count == 1 && size == LockResultBytes);
+    if (selector == SurfaceLookupFromPort) {
+        assert(portRefs == 1 && *id == 47);
+        if (shareMode == 3) return kIOReturnNotPermitted;
+        ++imported;
+    } else {
+        assert(selector == SurfaceLookup && *id == lookupReply[0x18]);
+        if (shareMode) return kIOReturnNotPermitted;
+    }
     memcpy(data, lookupReply, size);
     return 0;
 }
+#include "IrisSurfacePort.inc"
 void *IOMallocZero(unsigned n) { return calloc(1, n); }
 void IOFree(void *p, unsigned) { free(p); }
 #include "AvdSurface.inc"
@@ -397,7 +437,13 @@ int main() {
                 map[8] = map[40] = 1;
                 map[41] = 1;
                 map[20] = 3;
+                for (shareMode = 1; shareMode <= 3; ++shareMode) {
+                    assert(call(Method::Map, map) == kIOReturnNotPermitted);
+                    assert(!holderRefs && !portRefs && !clients);
+                }
+                shareMode = it % 2 ? 4 : 0;
                 assert(!call(Method::Map, map) && !call(Method::Map, map) && clients == 1);
+                assert(!holderRefs && !portRefs);
                 memcpy(drop, out, 176);
                 put(map, UINT32_MAX);
                 map[41] = 0;
@@ -435,6 +481,7 @@ int main() {
         assert(!active && !clients && surface.refs == 1 && !surface.wired && releases == int(it + 1));
     }
     assert(failures == 100 && sends == 300);
+    assert(imported == 200);
     assert(activity.clients == 600 && activity.creates == 500);
     assert(activity.accepted == 400 && activity.delivered == 100);
     assert(activity.maps == 400 * 3 + 193);

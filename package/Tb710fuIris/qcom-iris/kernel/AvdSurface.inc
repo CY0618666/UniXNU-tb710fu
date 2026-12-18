@@ -39,7 +39,23 @@ struct Binding {
         auto refuse = [this](IOReturn error) { clear(); return error; };
         if (!lookup) return refuse(kIOReturnNoMemory);
         auto result = surfaceMethod(client, SurfaceLookup, &id, 1, nullptr, 0, lookup, LockResultBytes);
-        if (result) {
+        if (result == kIOReturnNotPermitted) {
+            // A WebKit or VTDecoderXPC pool can belong to the sender.
+            // Only the current task's existing holder may export it.
+            auto *holder = processSurfaceClient(proc_selfpid());
+            if (!holder) {
+                activity.record(activity.mapFault, 5);
+                return refuse(result);
+            }
+            bool exported;
+            bzero(lookup, LockResultBytes);
+            result = importSurface(client, holder, uint32_t(id), lookup, exported);
+            holder->release();
+            if (result) {
+                activity.record(activity.mapFault, exported ? 7 : 6);
+                return refuse(result);
+            }
+        } else if (result) {
             activity.record(activity.mapFault, 3);
             return refuse(result);
         }
