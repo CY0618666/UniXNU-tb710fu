@@ -30,7 +30,16 @@ if(sample){
   ctx=c.getContext('2d',{willReadFrequently:true});
 }
 let n=0, seen=0, done=false, visible=true;
-const gaps=[], pauses=[];
+const gaps=[], pauses=[], timerPauses=[];
+if(flags.has('heartbeat')){
+  let lastTick=performance.now();
+  const timer=setInterval(()=>{
+    if(done){clearInterval(timer);return;}
+    const now=performance.now();
+    if(now-lastTick>25 && timerPauses.length<32)timerPauses.push([Date.now(),now-lastTick]);
+    lastTick=now;
+  },8);
+}
 let last, distance=0;
 if(flags.has('scroll')){
   v.style.cssText='position:fixed;top:0;left:0';
@@ -43,7 +52,7 @@ if(flags.has('scroll')){
   function scroll(t){
     if(done)return;
     if(last!==undefined)gaps.push(t-last);
-    if(t-last>25 && pauses.length<32) pauses.push([Math.round(v.currentTime*1000),t-last,scrollY]);
+    if(t-last>25 && pauses.length<32) pauses.push([Math.round(v.currentTime*1000),t-last,scrollY,Date.now()]);
     last=t;
     distance=Math.max(distance,scrollY);
     scrollTo(0,7*(240-Math.abs(gaps.length%480-240)));
@@ -59,8 +68,9 @@ function finish(reason) {
     width:v.videoWidth,height:v.videoHeight,dropped:q.droppedVideoFrames,total:q.totalVideoFrames};
   if(gaps.length){
     gaps.sort((a,b)=>a-b);
-    report.scroll={pauses,distance,samples:gaps.length,p95:gaps[Math.floor(gaps.length*.95)],
+    report.scroll={until:Date.now(),pauses,distance,samples:gaps.length,p95:gaps[Math.floor(gaps.length*.95)],
       max:gaps.at(-1),over25:gaps.filter(t=>t>25).length};
+    if(flags.has('heartbeat'))report.scroll.timerPauses=timerPauses;
     scrollTo(0,0);
   }
   label.textContent=JSON.stringify(report);
@@ -100,8 +110,31 @@ def counters():
                           ('vtpv', ('open', 'close', 'pic', 'ioc_err')), ('video', ('fault',))]:
         line, = [s for s in status.splitlines() if 'iris33-' + section + ':' in s]
         for key in keys:
-            result[key] = int(re.search(r'\b' + key + r'=(\d+)', line)[1])
+            if key == 'ioc_err' and ' ioc_errors=' in line:
+                key = 'ioc_errors'
+            result[key] = int(re.search(r'\b' + key + r'=(0[xX][0-9a-fA-F]+|\d+)\b', line)[1], 0)
     return result
+
+
+def close_test_tab(url):
+    # Only the loopback URL carrying this run's random token is ours.
+    script = """
+    on run argv
+        set targetURL to item 1 of argv
+        tell application "Safari"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if URL of t is targetURL then
+                        close t
+                        return
+                    end if
+                end repeat
+            end repeat
+        end tell
+        error "Test tab not found"
+    end run
+    """
+    subprocess.run(['/usr/bin/osascript', '-', url], input=script, text=True, check=True, timeout=10)
 
 
 def main():
@@ -109,11 +142,20 @@ def main():
     parser.add_argument('clip', type=Path)
     parser.add_argument('frames', type=int, help='expected number of coded pictures')
     parser.add_argument('--scroll', action='store_true', help='scroll behind the visible inline video')
+    parser.add_argument('--heartbeat', action='store_true', help='sample JS timer gaps alongside scroll callbacks')
+    parser.add_argument('--close-tab', action='store_true', help='include tab closure via Safari Automation in counters')
+    parser.add_argument('--hide-ms', type=int, help='test WebKit control fade timing on the fixture only')
     parser.add_argument('--timing-only', action='store_true',
                         help='disable canvas readbacks for timing, without verifying pixel changes')
     args = parser.parse_args()
+    if args.hide_ms is not None and not 1 <= args.hide_ms <= 60000:
+        parser.error('hide delay must be between 1 and 60000 ms')
     if not args.clip.is_file() or args.frames <= 0:
         parser.error('provide a local MP4 and a positive frame count')
+    page = PAGE
+    if args.hide_ms is not None:
+        # WebKit reads this attribute during media control initialization.
+        page = page.replace(b'<video ', f'<video data-auto-hide-delay="{args.hide_ms}" '.encode(), 1)
     length = args.clip.stat().st_size
     route = '/' + secrets.token_hex(16) + '/'
     results = queue.Queue(maxsize=1)
@@ -127,7 +169,7 @@ def main():
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.end_headers()
-                self.wfile.write(PAGE)
+                self.wfile.write(page)
                 return
             if self.path != route + 'clip.mp4':
                 return self.send_error(404)
@@ -163,7 +205,7 @@ def main():
                 return self.send_error(404)
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= 1024:
+                if not 0 < size <= 4096:
                     return self.send_error(400)
                 results.put_nowait(json.loads(self.rfile.read(size)))
             except (ValueError, queue.Full):
@@ -178,6 +220,8 @@ def main():
         try:
             url = f'http://127.0.0.1:{server.server_port}{route}'
             flags = [key for key, active in [('scroll', args.scroll), ('timing', args.timing_only)] if active]
+            if args.heartbeat:
+                flags.append('heartbeat')
             if flags:
                 url += '#' + '&'.join(flags)
             subprocess.run(['/usr/bin/open', '-a', 'Safari', url], check=True, timeout=10)
@@ -188,6 +232,9 @@ def main():
             server.shutdown()
             thread.join()
     time.sleep(2)
+    if args.close_tab:
+        close_test_tab(url)
+        time.sleep(3)
     after = counters()
     delta = {k: after[k] - v for k, v in before.items()}
     # A single clip must account for exactly one decoder session.
@@ -198,9 +245,10 @@ def main():
           (not args.scroll or report.get('scroll', {}).get('distance', 0) > 0) and
           (args.timing_only or (report.get('images') or 0) > 1) and report.get('n', 0) > 1 and
           complete and delta['open'] == delta['close'] == delta['creates'] and
-          not delta['err'] and not delta['ioc_err'] and not after['fault'] and
+          not delta['err'] and not delta.get('ioc_errors', delta.get('ioc_err')) and not after['fault'] and
           delta['in'] == delta['delivered'] == delta['pic'])
     print(json.dumps(dict(page=report, delta=delta, expected=args.frames, timing_only=args.timing_only,
+                          close_tab=args.close_tab, hide_ms=args.hide_ms,
                           picture_difference=extra, passed=bool(ok))))
     return 0 if ok else 1
 

@@ -17,9 +17,11 @@ static unsigned field(const char *section, const char *key) {
         fprintf(stderr, "Missing counter %s\n", key);
         exit(2);
     }
-    unsigned value;
-    if (sscanf(p + strlen(key), "%u", &value) != 1) exit(2);
-    return value;
+    const char *start = p + strlen(key);
+    char *end;
+    unsigned long value = strtoul(start, &end, 0);
+    if (end == start || value > UINT32_MAX) exit(2);
+    return (unsigned)value;
 }
 
 static struct Counters sample(void) {
@@ -32,7 +34,7 @@ static struct Counters sample(void) {
     const char *avd = strstr(buf, "iris33-avd:");
     return (struct Counters){
         field(avd, " creates="), field(avd, " in="), field(avd, " delivered="),
-        field(avd, " err="), field(strstr(buf, "iris33-vtpv:"), " ioc_err="),
+        field(avd, " err="), field(strstr(buf, "iris33-vtpv:"), strstr(buf, " ioc_errors=") ? " ioc_errors=" : " ioc_err="),
         field(strstr(buf, "iris33-video:"), " fault=")
     };
 }

@@ -592,3 +592,98 @@ native controls. The script records the first 32 gaps over 25 ms as
 [media time in ms, callback gap in ms, vertical scroll offset in CSS
 pixels]. The two gaps above 40 ms at 3.375 and 3.468 seconds warrant
 further compositor tracing. Their cause remains unconfirmed.
+
+### PL229 control timing and session lifetime
+
+On PL228, move only the auto-hide delay on the test video. With default
+controls, three of four 16-second Main10 runs had a 27 to 35 ms animation
+callback gap at 3468 to 3479 ms of media time. At an 8000 ms delay the
+two gaps moved to 7509 and 7510 ms (43 and 32 ms). Both 30000 ms trials
+had no gaps over 25 ms after the first second. With controls omitted,
+a separate 39 ms gap occurred at 11273 ms. Controls explain one cluster,
+but there are other sources of long frames. WebKit references are the
+[auto-hide timer](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/modern-media-controls/controls/auto-hide-controller.js),
+[per-element setting](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/modern-media-controls/media/media-controller.js)
+and [opacity transition](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/modern-media-controls/controls/media-controls.css).
+These upstream files help interpret timing. The installed Safari revision
+may differ.
+
+Run from scripts/tests on the logged-in tablet with a single-track
+3840x2160 HEVC Main10 clip at 30 fps. Use a 16-second clip for this test.
+
+~~~sh
+clang -O2 -Wno-deprecated-declarations tb710fu_safari_cadence.c -framework CoreVideo -o /tmp/cadence
+/tmp/cadence > /tmp/ticks.us &
+link_pid=$!
+sleep 4
+python3 tb710fu_safari_inline.py clip.mp4 480 --timing-only --scroll --close-tab
+wait "$link_pid"
+~~~
+
+Repeat separately with --hide-ms 8000 and --hide-ms 30000. The default
+preserves Safari controls. Use --heartbeat only in separate trials to
+compare 8 ms JS timer intervals with animation intervals. Scroll pause
+tuples now append Date.now() in ms. Compare nearby display callback
+timestamps after converting microseconds to ms. Verify that both endpoints
+are covered. Display link callback cadence cannot establish which surfaces
+were composited or presented. A passing decoder count alone does not
+establish smooth scrolling.
+
+Batch-closing 14 completed PL228 test tabs after recording their results
+added 19 creates and 9 capture allocation failures. The optional --close-tab
+requires Safari Automation permission and matches only this run's unique
+loopback URL. It waits three more seconds after closure before sampling.
+Counters are system-wide. The new cumulative ioc_errors field counts
+repeated errors that leave the same last ioc_err code. On older kernels
+the last-code comparison can miss repeated errors.
+
+Tablet build ea442b7 booted as 06FB59D5-15AB-3FFC-882F-B209E97537F4
+on 26C5035r with vt_paravirt=2 and tb710fu_iris33_avd=1. PL229 batches
+four P010 packs per loop and prefetches only within the active row.
+In two paired 4K user-space benchmarks the median fell from 3.521 to
+2.863 ms and from 3.327 to 2.883 ms. These timings used ordinary RAM.
+They do not measure the kernel's device mapping or Safari presentation.
+
+With the separate JS timer running, the default controls produced
+29 and 28 ms animation intervals at media times 3545 and 3574 ms.
+At an 8000 ms delay there was a 27 ms interval at 7475 ms. No JS timer
+gap over 25 ms coincided with those three gaps. Local display callback
+intervals stayed below 8 ms. Both trials submitted and delivered all
+480 pictures. A different 29 ms interval at 2398 ms overlapped a 28 ms
+timer gap. The measurements do not distinguish a late WebKit layer
+transaction from downstream compositor backpressure.
+
+The first iMac Blue run delivered 72 pictures with three system-wide
+AVD errors during login activity. A repeat passed with zero errors.
+Whiterose passed. Both matched the previous RGBA digests. Even passing
+runs logged VTMTSComputeFunction mismatched bitcast width twice per
+picture in NativeMetal. With NM_AIR_FORCE_FP16=1 scoped to one Whiterose
+process, two compute dispatches succeeded but the RGBA digest changed.
+Do not infer pixel equivalence or a Safari cause from a successful
+dispatch. The SM8650 [vendor profile menu](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650/blob/oneplus/sm8650_v_15.0.0_oneplus12/vendor/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_control.c#L50-L56)
+does not list Range Extensions. The direct firmware rejection remains
+the stronger evidence for this particular monochrome fixture.
+
+The FP16 comparison populated one persistent AIR cache entry. A new
+process without the override returned the same changed digest. After
+isolating only that new entry, Whiterose again matched the earlier
+digest and the compiler diagnostic returned. Isolate caches in future
+compiler comparisons. Two separate alpha runs at default settings
+matched the PL228 RGBA digest but delivered only two of four pictures.
+Keep the auxiliary fallback and report both hardware checks as failed.
+
+On PL229 each short H.264, HEVC Main and Main10 pixel check produced
+60 deliveries, changing canvas samples and a single open/close pair.
+The synchronous canvas reads caused large pauses. Exclude those runs
+from timing comparisons. One 16-second trial with the delay set to
+8000 ms submitted and delivered only 446 of 480 while the system was
+busy. It failed. A later trial with the same delay delivered all 480
+with a maximum gap of 24 ms. Do not discard the earlier failure.
+
+In 11 Main10 scroll timing runs (including delay and timer controls),
+10 passed the exact frame-count check. All 11 created one session each
+with matching closes and no new media ioctl errors. The last two default
+runs after cache isolation both reported 480 presented, 480 delivered,
+8 ms p95, and one gap over 25 ms each (27 and 26 ms, both near 2.4 s).
+Earlier default runs included a startup gap up to 163 ms. These results
+do not demonstrate a complete fix for scroll stalls or batch teardown.
