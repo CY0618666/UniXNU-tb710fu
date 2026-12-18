@@ -62,7 +62,7 @@ struct SubmitWindow {
             ageNs[i] += elapsedNs;
         }
         if (!delta) return false;
-        if (delta >= 2 || count == 3 || (count && ageNs[0] <= 36000000ull)) {
+        if (delta >= 2 || count == 3 || (count && ageNs[0] <= 24000000ull)) {
             reset();
             return true;
         }
