@@ -1,4 +1,7 @@
-Scale 4 KiB macOS VM free-page limits to 16 KiB byte parity and add bounded zero-swap idle compressor.
+Scale 4 KiB macOS free-page limits and pace the supplemental anonymous-page scanner.
+
+Origin-Commit: 47b6bb8921e9bd34f6cb28068c290bd24502ef7a
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
 
 On arm64 without __ARM_16K_PG__, PAGE_SHIFT expands to runtime extern int PAGE_SHIFT_CONST, so
 4 KiB checks must run at runtime (PAGE_SHIFT == 12) rather than #if PAGE_SHIFT == 12. Scale macOS
@@ -6,9 +9,12 @@ free-page limits 4x in vm_page_free_reserve() (27/55/64 MiB byte parity with App
 and start a MAXPRI_THROTTLE VM_idle_compress thread that runs vm_pageout_page_queue() in <= 4096-page
 (16 MiB) sub-batches up to vm_idle_compress_batch_pages total per tick (default target 3200 MiB,
 delay 30s), re-checking used/compressor/free/hibernation guards before every sub-batch, backing off
-after a cold-sweep streak on hot working sets, and never invoking swap.
+after a cold-sweep streak on hot working sets, and never invoking swap directly.
+The adaptive default yields to pageout and heavy refaults, budgets at most one sub-batch
+per tick, and keeps active pages for the ordinary VM scanner. The privileged
+vm.tb710fu_idle_compress policy selects parked, original or adaptive operation.
+The vm_idle_compress_target_mb=0 boot argument still prevents worker creation.
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
-index 53fb0c7..41cc4aa 100644
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
 @@ -4393,16 +4393,31 @@ vm_page_free_reserve(
@@ -67,13 +73,13 @@ index 53fb0c7..41cc4aa 100644
  	}
  
  	if (vm_page_free_target < vm_page_free_min + 5) {
-@@ -6004,6 +6019,241 @@ vm_pageout(void)
+@@ -6004,6 +6019,304 @@ vm_pageout(void)
  
  
  
 +#if XNU_TARGET_OS_OSX
 +/*
-+ * Proactive bounded in-RAM idle anonymous compressor for 4 KiB macOS (swap stays 0).
++ * Proactive bounded in-RAM idle anonymous compressor for 4 KiB macOS.
 + * Checked at runtime via PAGE_SHIFT == 12 (on arm64 without __ARM_16K_PG__, PAGE_SHIFT
 + * expands to runtime extern int PAGE_SHIFT_CONST and cannot be tested with #if).
 + * Runs at MAXPRI_THROTTLE in <= 4096-page (16 MiB) sub-batches up to
@@ -91,6 +97,26 @@ index 53fb0c7..41cc4aa 100644
 +static uint32_t vm_idle_compress_wait_event = 0;
 +uint64_t vm_idle_compress_runs = 0;
 +uint64_t vm_idle_compress_pages_moved = 0;
++uint64_t vm_idle_compress_deferred = 0;
++int vm_idle_compress_policy = 2;
++
++/*
++ * A quarter of one sub-batch faulted back in, or a full sub-batch paged
++ * in, indicates an active working set. Wait for two quiet intervals before
++ * resuming. Only this worker owns the history. The demand pager and its
++ * compressor queues continue normally in every mode.
++ */
++static inline bool
++vm_idle_compress_quiet(uint64_t decompressed, uint64_t paged_in, uint32_t *hold)
++{
++	if (decompressed >= VM_IDLE_COMPRESS_SUBBATCH_PAGES / 4u ||
++	    paged_in >= VM_IDLE_COMPRESS_SUBBATCH_PAGES) {
++		*hold = 2;
++	} else if (*hold > 0) {
++		--*hold;
++	}
++	return *hold == 0;
++}
 +
 +static void
 +vm_pageout_idle_compress_sleep_ms(uint32_t msecs)
@@ -101,9 +127,12 @@ index 53fb0c7..41cc4aa 100644
 +}
 +
 +static bool
-+vm_pageout_idle_compress_should_run(uint32_t target_mb)
++vm_pageout_idle_compress_should_run(uint32_t target_mb, int policy)
 +{
-+	if (target_mb == 0 ||
++	if (target_mb == 0 || policy == 0 ||
++	    policy != os_atomic_load(&vm_idle_compress_policy, relaxed) ||
++	    !vm_compressor_available || !VM_CONFIG_COMPRESSOR_IS_ACTIVE ||
++	    (policy == 2 && vm_page_free_count <= vm_page_free_target) ||
 +	    !VM_CONFIG_COMPRESSOR_IS_PRESENT ||
 +	    hibernation_vmqueues_inspection ||
 +	    hibernate_cleaning_in_progress ||
@@ -130,6 +159,7 @@ index 53fb0c7..41cc4aa 100644
 +	vm_page_queue_head_t *q,
 +	size_t q_budget,
 +	uint32_t target_mb,
++	int policy,
 +	size_t *total_scanned,
 +	size_t max_total_scan)
 +{
@@ -137,7 +167,7 @@ index 53fb0c7..41cc4aa 100644
 +	size_t q_moved = 0;
 +
 +	while (q_scanned < q_budget && *total_scanned < max_total_scan) {
-+		if (!vm_pageout_idle_compress_should_run(target_mb)) {
++		if (!vm_pageout_idle_compress_should_run(target_mb, policy)) {
 +			break;
 +		}
 +		size_t rem_q = q_budget - q_scanned;
@@ -170,18 +200,58 @@ index 53fb0c7..41cc4aa 100644
 +		vm_pageout_idle_compress_sleep_ms(vm_idle_compress_startup_delay_sec * 1000u);
 +	}
 +
++	uint32_t hold = 2;
++	bool sampled = false;
++	uint64_t last_decomp = 0;
++	uint64_t last_pageins = 0;
 +	for (;;) {
 +		uint32_t sleep_sec = vm_idle_compress_interval_sec;
 +		const uint32_t target_mb = vm_idle_compress_target_mb;
++		const int policy = os_atomic_load(&vm_idle_compress_policy, relaxed);
++		const uint64_t decomp = counter_load(&vm_statistics_decompressions);
++		const uint64_t pageins = counter_load(&vm_statistics_pageins);
++		const bool quiet = sampled && vm_idle_compress_quiet(decomp - last_decomp,
++		    pageins - last_pageins, &hold);
++		sampled = true;
++		last_decomp = decomp;
++		last_pageins = pageins;
 +
-+		if (!vm_pageout_idle_compress_should_run(target_mb)) {
++		if (!vm_pageout_idle_compress_should_run(target_mb, policy)) {
 +			zero_move_streak = 0;
 +			uint32_t idle_sleep = (sleep_sec < 5u) ? 5u : sleep_sec;
 +			vm_pageout_idle_compress_sleep_ms(idle_sleep * 1000u);
 +			continue;
 +		}
 +
++		if (policy == 2 && !quiet) {
++			zero_move_streak = 0;
++			os_atomic_inc(&vm_idle_compress_deferred, relaxed);
++			vm_pageout_idle_compress_sleep_ms(sleep_sec * 1000u);
++			continue;
++		}
++
++		size_t batch = (size_t)vm_idle_compress_batch_pages;
 +		vm_page_lock_queues();
++		if (policy == 2) {
++			/*
++			 * Budget against the free laundry slots while holding the
++			 * queue lock. This snapshot reserves nothing. The ordinary
++			 * helper still enforces flow control if pageout races us.
++			 */
++			const struct vm_pageout_queue *iq = &vm_pageout_queue_internal;
++			if (!iq->pgo_inited || VM_PAGE_Q_THROTTLED(iq)) {
++				vm_page_unlock_queues();
++				vm_pageout_idle_compress_sleep_ms(sleep_sec * 1000u);
++				continue;
++			}
++			size_t room = iq->pgo_maxlaundry - iq->pgo_laundry;
++			if (room > VM_IDLE_COMPRESS_SUBBATCH_PAGES) {
++				room = VM_IDLE_COMPRESS_SUBBATCH_PAGES;
++			}
++			if (batch > room) {
++				batch = room;
++			}
++		}
 +		if (vm_pageout_anonymous_pages_active == TRUE) {
 +			vm_page_unlock_queues();
 +			vm_pageout_idle_compress_sleep_ms(sleep_sec * 1000u);
@@ -193,35 +263,34 @@ index 53fb0c7..41cc4aa 100644
 +		const size_t active_cnt = vm_page_active_count;
 +		vm_page_unlock_queues();
 +
-+		const size_t batch = (size_t)vm_idle_compress_batch_pages;
 +		size_t scanned = 0;
 +		size_t moved = 0;
 +
 +		if (throttled_cnt > 0 && scanned < batch) {
 +			moved += vm_pageout_idle_compress_scan_queue(
-+			    &vm_page_queue_throttled, throttled_cnt, target_mb, &scanned, batch);
++			    &vm_page_queue_throttled, throttled_cnt, target_mb, policy, &scanned, batch);
 +		}
 +
 +		if (anon_cnt > 0 && scanned < batch) {
 +			moved += vm_pageout_idle_compress_scan_queue(
-+			    &vm_page_queue_anonymous, anon_cnt, target_mb, &scanned, batch);
++			    &vm_page_queue_anonymous, anon_cnt, target_mb, policy, &scanned, batch);
 +		}
 +
-+		if (moved < (batch / 4) && active_cnt > 0 && scanned < batch) {
++		if (policy == 1 && moved < (batch / 4) && active_cnt > 0 && scanned < batch) {
 +			moved += vm_pageout_idle_compress_scan_queue(
-+			    &vm_page_queue_active, active_cnt, target_mb, &scanned, batch);
++			    &vm_page_queue_active, active_cnt, target_mb, policy, &scanned, batch);
 +		}
 +
 +		vm_page_lock_queues();
 +		vm_pageout_anonymous_pages_active = FALSE;
 +		vm_page_unlock_queues();
 +
-+		vm_idle_compress_runs++;
-+		vm_idle_compress_pages_moved += moved;
++		os_atomic_inc(&vm_idle_compress_runs, relaxed);
++		os_atomic_add(&vm_idle_compress_pages_moved, moved, relaxed);
 +		if (moved > 0 && !logged_first_move) {
 +			logged_first_move = true;
 +			printf("[vm-idle-compress] first pass moved=%zu scanned=%zu runs=%llu free=%u target=%uMiB\n",
-+			    moved, scanned, (unsigned long long)vm_idle_compress_runs,
++			    moved, scanned, (unsigned long long)os_atomic_load(&vm_idle_compress_runs, relaxed),
 +			    vm_page_free_count, target_mb);
 +		}
 +
@@ -309,7 +378,7 @@ index 53fb0c7..41cc4aa 100644
  kern_return_t
  vm_pageout_internal_start(void)
  {
-@@ -6087,6 +6337,9 @@ vm_pageout_internal_start(void)
+@@ -6087,6 +6400,9 @@ vm_pageout_internal_start(void)
  			panic("vm_pageout: Unable to create compressor thread no. %d (%d)\n", i, result);
  		}
  	}
@@ -319,3 +388,57 @@ index 53fb0c7..41cc4aa 100644
  	return result;
  }
  
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2696,6 +2696,50 @@
+ extern unsigned int     vm_page_free_target;
+ SYSCTL_INT(_vm, OID_AUTO, vm_page_free_target, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_page_free_target, 0, "Pageout daemon free target");
++#if XNU_TARGET_OS_OSX
++extern int vm_idle_compress_policy;
++extern uint64_t vm_idle_compress_runs;
++extern uint64_t vm_idle_compress_pages_moved;
++extern uint64_t vm_idle_compress_deferred;
++
++static int
++tb710fu_idle_compress_ctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int policy = __atomic_load_n(&vm_idle_compress_policy, __ATOMIC_RELAXED);
++	int changed;
++	int error = sysctl_io_number(req, policy, sizeof(policy), &policy, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (policy < 0 || policy > 2) {
++		return EINVAL;
++	}
++	__atomic_store_n(&vm_idle_compress_policy, policy, __ATOMIC_RELAXED);
++	return 0;
++}
++SYSCTL_PROC(_vm, OID_AUTO, tb710fu_idle_compress,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, tb710fu_idle_compress_ctl, "I",
++    "Supplemental anonymous page scan (0 parked, 1 original, 2 adaptive)");
++
++static int
++tb710fu_idle_compress_stat SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg2)
++	uint64_t value = __atomic_load_n((uint64_t *)arg1, __ATOMIC_RELAXED);
++	return SYSCTL_OUT(req, &value, sizeof(value));
++}
++SYSCTL_PROC(_vm, OID_AUTO, tb710fu_idle_compress_runs,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, &vm_idle_compress_runs, 0,
++    tb710fu_idle_compress_stat, "Q", "Supplemental scans");
++SYSCTL_PROC(_vm, OID_AUTO, tb710fu_idle_compress_pages,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, &vm_idle_compress_pages_moved, 0,
++    tb710fu_idle_compress_stat, "Q", "Pages queued by supplemental scans");
++SYSCTL_PROC(_vm, OID_AUTO, tb710fu_idle_compress_deferred,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, &vm_idle_compress_deferred, 0,
++    tb710fu_idle_compress_stat, "Q", "Scans deferred after memory activity");
++#endif
+
+ SYSCTL_INT(_vm, OID_AUTO, memory_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_pageout_state.vm_memory_pressure, 0, "Memory pressure indicator");
