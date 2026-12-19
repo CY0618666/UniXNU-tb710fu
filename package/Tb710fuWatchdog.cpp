@@ -133,8 +133,18 @@ bool resolve_slide(void)
 
 	const OSMetaClass *meta = find_meta_class("IOWatchdog");
 	if (!meta) {
-		printf("TB710FU Watchdog: metaclass IOWatchdog not in kernel\n");
-		return false;
+		/* com.apple.driver.AppleARMWatchdogTimer is prelinked into the kernel
+		 * cache, but its personality (wdt,s5l8960x) never matches on SM8650 so
+		 * its C++ static constructors (IOWatchdog::gMetaClass) do not run until
+		 * we explicitly load the kext by identifier. */
+		const OSReturn loadRc =
+		    OSKextLoadKextWithIdentifier("com.apple.driver.AppleARMWatchdogTimer");
+		meta = find_meta_class("IOWatchdog");
+		if (!meta) {
+			printf("TB710FU Watchdog: metaclass IOWatchdog not in kernel (kext load=0x%x)\n",
+			       (unsigned int)loadRc);
+			return false;
+		}
 	}
 
 	/* Match Tb710fuInputProbe.cpp: on macOS ARM64 the prelinked kernel runs at
@@ -255,6 +265,7 @@ tb710fu_watchdog_start(void)
 		return;
 	}
 
+	service->registerService();
 	resources->release();
 	printf("TB710FU Watchdog: IOWatchdog published, watchdogd can connect\n");
 }

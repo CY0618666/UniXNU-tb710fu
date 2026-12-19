@@ -62,43 +62,39 @@ if [ -d "$RIME_PREFIX/lib/rime-plugins" ]; then
   cp -L "$RIME_PREFIX/lib/rime-plugins/"*.dylib "$APP/Contents/Frameworks/rime-plugins/" 2>/dev/null || true
   chmod 755 "$APP/Contents/Frameworks/rime-plugins/"*.dylib 2>/dev/null || true
 fi
-python3 - "$APP/Contents/MacOS/OPDInputMethod" "$APP/Contents/Frameworks" <<'PY'
-import glob, os, shutil, subprocess, sys
+bundle_one_binary() {
+  local cur="$1"
+  local dep base dst real
+  while IFS= read -r dep; do
+    [ -z "$dep" ] && continue
+    base="$(basename "$dep")"
+    dst="$APP/Contents/Frameworks/$base"
+    if [ ! -f "$dst" ]; then
+      real="$(readlink -f "$dep" 2>/dev/null || echo "$dep")"
+      cp -L "$real" "$dst"
+      chmod 755 "$dst"
+      install_name_tool -id "@executable_path/../Frameworks/$base" "$dst"
+      QUEUE+=("$dst")
+    fi
+    install_name_tool -change "$dep" "@executable_path/../Frameworks/$base" "$cur"
+  done < <(otool -L "$cur" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew/|/usr/local/)' || true)
+}
 
-main_bin = sys.argv[1]
-fw_dir = sys.argv[2]
-
-def otool_deps(path):
-    out = subprocess.check_output(["otool", "-L", path], text=True)
-    deps = []
-    for line in out.splitlines()[1:]:
-        dep = line.strip().split(" (")[0]
-        if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
-            deps.append(dep)
-    return deps
-
-seen = {}
-plugins = sorted(glob.glob(os.path.join(fw_dir, "rime-plugins", "*.dylib")))
-for p in plugins:
-    base = os.path.basename(p)
-    subprocess.check_call(["install_name_tool", "-id", f"@executable_path/../Frameworks/rime-plugins/{base}", p])
-queue = [main_bin] + plugins
-while queue:
-    cur = queue.pop(0)
-    for dep in otool_deps(cur):
-        base = os.path.basename(dep)
-        dst = os.path.join(fw_dir, base)
-        if base not in seen:
-            real = os.path.realpath(dep)
-            shutil.copy2(real, dst)
-            os.chmod(dst, 0o755)
-            seen[base] = dst
-            subprocess.check_call(["install_name_tool", "-id", f"@executable_path/../Frameworks/{base}", dst])
-            queue.append(dst)
-        subprocess.check_call(["install_name_tool", "-change", dep, f"@executable_path/../Frameworks/{base}", cur])
-
-print(f"    Bundled {len(seen)} self-contained dylibs + {len(plugins)} plugins: {', '.join(sorted(seen.keys()))}")
-PY
+QUEUE=("$APP/Contents/MacOS/OPDInputMethod")
+if [ -d "$APP/Contents/Frameworks/rime-plugins" ]; then
+  for p in "$APP/Contents/Frameworks/rime-plugins/"*.dylib; do
+    [ -f "$p" ] || continue
+    base="$(basename "$p")"
+    install_name_tool -id "@executable_path/../Frameworks/rime-plugins/$base" "$p"
+    QUEUE+=("$p")
+  done
+fi
+idx=0
+while [ "$idx" -lt "${#QUEUE[@]}" ]; do
+  bundle_one_binary "${QUEUE[$idx]}"
+  idx=$((idx + 1))
+done
+echo "    Bundled self-contained dylibs into Contents/Frameworks/ (processed ${#QUEUE[@]} binaries)"
 
 echo "==> [4/5] Copying rime-ice (雾凇拼音) schema & dicts into Contents/SharedSupport/..."
 cp -R "$RIME_ICE_DIR/"*.yaml "$APP/Contents/SharedSupport/" 2>/dev/null || true
