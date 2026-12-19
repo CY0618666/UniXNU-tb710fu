@@ -96,11 +96,9 @@ struct Tb710fuBtVscShim {
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
-        if (opcode == 0x0c03u) {
-            hasRandomAddress = false;
-        } else if ((opcode == 0x2005u && plen == 6u) || (opcode == 0x2035u && plen == 7u)) {
-            hasRandomAddress = true;
-        } else if (opcode == 0x200bu && plen == 7u) {
+        // Only a successful LE Set Random Address completion establishes
+        // the scanner address. 0x2035 only changes an advertising set.
+        if (opcode == 0x200bu && plen == 7u) {
             const uint8_t origOat = params[5];
             if (!hasRandomAddress && (origOat == 0x01u || origOat == 0x03u)) {
                 params[5] = uint8_t(origOat & ~0x01u);
@@ -191,6 +189,11 @@ struct Tb710fuBtVscShim {
     void noteEvent(const uint8_t *ev, size_t len) {
         if (len < 4u) return;
         const uint8_t event = ev[1];
+        if (event == 0x0eu && len >= 7u && ev[6] == 0) {
+            const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
+            if (op == 0x2005u) hasRandomAddress = true;
+            if (op == 0x0c03u) hasRandomAddress = false;
+        }
         if (event == 0x03u && len >= 14u) {
             /* Connection Complete: status, handle(2), bdaddr(6), link_type, encryption_enabled */
             ++classicConnects;
@@ -480,7 +483,9 @@ struct Tb710fuBtVscShim {
 
     int pullFrame(uint32_t (*take)(uint8_t *, uint32_t)) {
         if (txReady) return 1;
-        if (txStreamRemain > 0) {
+        // A short TTY read can leave the first chunk partially assembled.
+        // Do not overwrite it with continuation bytes.
+        if (txStreamRemain > 0 && txHave == 0) {
             const size_t want = txStreamRemain < sizeof(txBuf) ? txStreamRemain : sizeof(txBuf);
             const size_t got = take(txBuf, uint32_t(want));
             if (!got) return 0;
