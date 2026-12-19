@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_METAL_COMMIT = "82c2454f2289ec37954a408a5d9f8cbb690046c2"
+NATIVE_METAL_COMMIT = "db624fa171b0a414a6fd400b20a479749941d123"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -45,7 +45,6 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
     "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
     "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
-    "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
     "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
     "patches/native-metal/0022-air-cache-store.patch",
     "patches/native-metal/0023-native-metal-main-tb710fu.patch",
@@ -547,7 +546,8 @@ def build_native_metal_v2(
     for marker in ('const SEL addArgsSel = sel_registerName("additionalCompilerArguments")',
                    'const SEL extraSel = sel_registerName("additionalCompilerArguments")',
                    'const BOOL videoPool =', 'const BOOL needsCoreImageHeaders =',
-                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:'):
+                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:',
+                   '- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:'):
         require(mm_text.count(marker) == 1, f"Expected one NativeMetal implementation of {marker}")
 
     objc_obj = obj_dir / "NativeAdrenoMetalV2.o"
