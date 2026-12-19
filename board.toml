@@ -148,6 +148,7 @@ kernel_args = [
   "data-persist=2",
   "apfs-boot-shim=1",
   "disable-watchdogd=1",
+  "-wdt_no_pmu",
   "aks=1",
   "aks-sls=3",
   "acm_fastsim=1",
