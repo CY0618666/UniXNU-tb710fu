@@ -52,6 +52,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0024-raw-integer-vfd-conversion.patch",
     "patches/native-metal/0025-cpu-profile-scope.patch",
     "patches/native-metal/0026-batch-vertex-reads.patch",
+    "patches/native-metal/0027-a750-indexed-indirect-runs.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
