@@ -27,6 +27,8 @@
 #include <string>
 
 #include "OPDUnlockCore.h"
+#include "OPDLoginRpc.h"
+#include <sys/sysctl.h>
 #include "OPDUnlockBridge.h"
 
 using namespace opd_unlock;
@@ -45,47 +47,15 @@ void pluginLog(const char *fmt, ...) {
     os_log(OS_LOG_DEFAULT, "[OPDUnlockPlugin] %{public}s", msg);
 }
 
-bool daemonRpc(const std::string &reqJson, std::string &respJson) {
-    respJson.clear();
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
+bool daemonRpc(const std::string &request, std::string &reply) {
+    return loginRpc(kDaemonSockPath, request, reply, RpcClock::now() + std::chrono::seconds(4));
+}
 
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 4, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, kDaemonSockPath, sizeof(addr.sun_path));
-    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-        close(fd);
-        return false;
-    }
-
-    std::string line = reqJson + "\n";
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) {
-            secureZeroString(line);
-            close(fd);
-            return false;
-        }
-        off += static_cast<size_t>(w);
-    }
-    secureZeroString(line);
-
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        respJson.append(buf, static_cast<size_t>(n));
-        if (respJson.find('\n') != std::string::npos || respJson.size() > 16384) break;
-    }
-    secureZero(buf, sizeof(buf));
-    close(fd);
-    return !respJson.empty();
+bool devAutoLoginRequested() {
+    char args[2048] = {};
+    size_t len = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
+    return bootArgsHasFlag(args, "autologin", "1");
 }
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
@@ -281,19 +251,14 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     // 0. Dev cold-boot auto-login fast path: active ONLY when boot-arg autologin=1 AND
     //    macOS native autoLoginUser + /etc/kcpassword are enabled, and strictly once per cold boot.
     //    Subsequent power-button locks (SACSwitchToLoginWindow) / logouts still show PIN/Pattern UI.
-    {
-        // Fast UFS 4.0 QD=16 cold boots can launch SecurityAgentHelper ~0.5-1.5s before launchd finishes
-        // starting opd-unlockd; retry RPC briefly (up to 4s) until the daemon answers, with 0ms wait when ready.
+    const bool devBoot = devAutoLoginRequested();
+    // Budget includes daemon startup, touch acquisition and initial status. Retry only
+    // while launchd has not bound the socket. Do not replay a submitted request.
+    const auto deadline = RpcClock::now() + std::chrono::seconds(devBoot ? 4 : 2);
+    if (devBoot) {
         std::string autoResp;
-        bool rpcOk = false;
-        for (int attempt = 0; attempt < 40; ++attempt) {
-            if (access(kDaemonSockPath, F_OK) == 0 &&
-                daemonRpc("{\"cmd\":\"try_boot_autologin\"}", autoResp)) {
-                rpcOk = true;
-                break;
-            }
-            usleep(100000);
-        }
+        bool rpcOk = loginRpc(kDaemonSockPath, "{\"cmd\":\"try_boot_autologin\"}",
+                              autoResp, deadline, true);
         if (rpcOk) {
             bool ok = false;
             std::string user, pass;
@@ -311,7 +276,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
     // 1. Acquire direct touch mode (switches trackpad -> touch inside root opd-unlockd)
     std::string acqResp;
-    if (daemonRpc("{\"cmd\":\"touch_acquire\"}", acqResp)) {
+    if (loginRpc(kDaemonSockPath, "{\"cmd\":\"touch_acquire\"}", acqResp, deadline, !devBoot)) {
         m->touchAcquired = true;
         pluginLog("touch_acquire OK: %s", acqResp.c_str());
     } else {
@@ -320,7 +285,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
     // 2. Fetch initial status JSON (fallback to safe native password JSON if daemon unreachable)
     std::string statusResp;
-    if (!daemonRpc("{\"cmd\":\"status\"}", statusResp)) {
+    if (!loginRpc(kDaemonSockPath, "{\"cmd\":\"status\"}", statusResp, deadline)) {
         statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"macos\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true}";
         pluginLog("daemon status unreachable -> forcing native password fallback");
     }
