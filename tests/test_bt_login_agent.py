@@ -17,6 +17,8 @@ class BluetoothLoginAgent(unittest.TestCase):
         xml = ast.literal_eval("(" + literal.split(";\n\n", 1)[0] + ")")
         job = plistlib.loads(xml.encode())
         self.assertTrue(job["RunAtLoad"])
+        self.assertNotIn("system_profiler", xml)
+        self.assertNotIn("screenIsLocked", xml)
         shell, flag, script = job["ProgramArguments"]
         self.assertEqual((shell, flag), ("/bin/sh", "-c"))
         if sh := shutil.which("sh"):
@@ -55,7 +57,7 @@ function run(frames, expectedCalls, expectedWaits) {
             openConnectionWithPageTimeoutAuthenticationRequired(target, timeout, auth) {
                 assert.equal(target, null);
                 assert.equal(auth, true);
-                assert.equal(timeout, waits.at(-1) <= 5 ? 0x1800 : waits.at(-1) < 80 ? 0x0c00 : 0x0800);
+                assert.equal(timeout, 0x0800);
                 calls.push([pass, addressString]);
                 if (this.connectOnOpen) this.isConnected = true;
                 return this.error || 0;
@@ -90,12 +92,14 @@ function run(frames, expectedCalls, expectedWaits) {
 const kb = ['keyboard', 0x2540], mouse = ['mouse', 0x0580], combo = ['combo', 0x05c0];
 const kbConn = [...kb, {isConnected: true}], failed = [...kb, {error: 1}], removed = [...kb, {isPaired: false}];
 run(['off', [kbConn], [kb]], [[2, 'keyboard']], [2, 5, 2, 5]);
-run([[], [mouse, combo], [mouse, combo]], [[1, 'mouse'], [1, 'combo'], [2, 'mouse'], [2, 'combo']]);
+run([[], [mouse, combo], [mouse, combo]], [[1, 'mouse'], [2, 'combo']]);
 run([[kbConn]], [], [2]);
 run([[kbConn], [kb], [kbConn]], [[1, 'keyboard']], [2, 2, 5]);
 run([[failed], 'off', [kb]], [[0, 'keyboard'], [2, 'keyboard']], [2, 5, 10, 20]);
 run([[removed, ['audio', 0x0440], ['gamepad', 0x0508], ['unknown', 0]]],
-    [[0, 'audio'], [0, 'gamepad']], [2, 5]);
+    [], [2]);
+run([[failed, mouse], [failed, mouse], [failed, mouse]], [[0,'keyboard'], [1,'mouse'], [2,'keyboard']]);
+run([[[...kb, {connectOnOpen:true}]]], [[0, 'keyboard']], [2]);
 run(Array(7).fill([failed]), Array.from({length: 7}, (_, i) => [i, 'keyboard']),
     [2, 5, 10, 20, 40, 80, 300, 300]);
 """
