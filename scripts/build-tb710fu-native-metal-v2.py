@@ -57,6 +57,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0029-iosurface-empty-geom-recovery.patch",
     "patches/native-metal/0030-a750-size-vsc-for-active-binning-mode.patch",
     "patches/native-metal/0031-a750-allocate-vsc-on-demand.patch",
+    "patches/native-metal/0032-deduplicate-indirect-read-stages.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
