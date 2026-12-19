@@ -18,6 +18,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/task.h>
+#include <kern/clock.h>
+#include "../Tb710fuPowerPolicy.h"
 #include <kern/thread_call.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
@@ -828,6 +830,8 @@ extern "C" bool tb710fu_backlight_power(bool on)
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
+    // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
+    if (ok && on) tb710fu_interaction_started(mach_absolute_time());
     return ok;
 }
 
@@ -845,6 +849,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
         IOLockUnlock(lock);
         return -19;
     }
+    const bool waking = level && tb710fu_backlight_is_off();
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
@@ -852,6 +857,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     }
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
+    if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
     return rc;
 }
 
