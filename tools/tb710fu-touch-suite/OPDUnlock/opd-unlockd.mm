@@ -76,7 +76,7 @@ PeerInfo inspectPeer(int fd) {
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
 
-std::string buildStatusJson() {
+std::string buildStatusJson(bool includeSystemSettings = true) {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
     bool vaultOk = vaultExists && loadVault(env);
@@ -88,10 +88,12 @@ std::string buildStatusJson() {
 
     std::string resp = "{";
     resp += "\"ok\":true";
-    resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
-    resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
-    resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
-    resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
+    if (includeSystemSettings) {
+        resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
+        resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
+        resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
+        resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
+    }
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
     resp += ",\"vaultCorrupt\":" + jsonBool(vaultCorrupt);
     resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : "") + "\"";
@@ -147,7 +149,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
     if (cmd == "status") {
-        return buildStatusJson();
+        // The unlock view needs the vault, lockout and display, never a security(1) subprocess.
+        return buildStatusJson(!peer.isSecurityAgentHelper);
     }
 
     if (cmd == "get_display_state") {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPDPinPadView — Fullscreen 1:1 Dark Clear Liquid Glass PIN, Pattern & Native Password
-// Unlock UI for OPPO Pad Mini (OPD2515, 8.8" 1680x2520 @ 120 Hz OLED).
+// Unlock UI for Lenovo TB710FU (2000x3200).
 //
 // Visual spec aligned with OPDLiquidGlassUI.swift (Boot #117):
 //   - NSAppearance(named: .darkAqua) + .glassEffect(.clear.tint(.black.opacity(0.18)).interactive())
@@ -75,7 +75,7 @@ struct OPDUnlockStatusModel {
 
 // MARK: - Native Wallpaper Backdrop Loader (fast downscaled thumbnail, <=30 ms)
 
-private func loadLockscreenBackdrop() -> NSImage? {
+private func loadLockscreenBackdrop() -> CGImage? {
     let candidates = [
         "/System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic",
         "/System/Library/Desktop Pictures/Sonoma.heic",
@@ -88,10 +88,11 @@ private func loadLockscreenBackdrop() -> NSImage? {
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1680,
+            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceShouldCacheImmediately: true,
         ]
         if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            return cg
         }
     }
     return nil
@@ -271,7 +272,7 @@ struct OPDUnlockRootView: View {
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
 
-    @State private var backdrop: NSImage? = loadLockscreenBackdrop()
+    @State private var backdrop: NSImage?
     @State private var now: Date = Date()
     @State private var status: OPDUnlockStatusModel
     @State private var mode: OPDUnlockMode
@@ -329,12 +330,12 @@ struct OPDUnlockRootView: View {
         _bannerMessage = State(initialValue: initBanner)
     }
 
-    // Effective HiDPI scale (1680 px native short edge / logical short edge pt):
+    // Effective HiDPI scale (2000 px native short edge / logical short edge pt):
     // macOS HiDPI 2.0x / 2.5x / 2.625x all report backingScaleFactor == 2.0, so compute from geo.size.
     private func effectiveScale(for size: CGSize) -> CGFloat {
         let shortSide = min(size.width, size.height)
         guard shortSide > 1.0 else { return 2.5 }
-        return max(1.0, min(3.5, 1680.0 / shortSide))
+        return max(1.0, min(3.5, 2000.0 / shortSide))
     }
 
     // Physical button diameter >= 13.5 mm across 2.0x (92pt), 2.5x (76pt), 2.625x (74pt)
@@ -499,6 +500,13 @@ struct OPDUnlockRootView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
+        .task {
+            guard backdrop == nil else { return }
+            let image = await Task.detached(priority: .utility) { loadLockscreenBackdrop() }.value
+            if !Task.isCancelled, let image {
+                backdrop = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            }
+        }
         .onReceive(clockTimer) { t in
             now = t
             if cooldownSec > 0 {

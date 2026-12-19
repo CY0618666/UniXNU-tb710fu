@@ -112,7 +112,7 @@ uint32_t readLiveEffectiveScaleMilli(CGDirectDisplayID d) {
     CGDisplayModeRelease(cur);
     size_t shortSide = (w < h) ? w : h;
     if (shortSide == 0u) return 0u;
-    double eff = 1680.0 / static_cast<double>(shortSide);
+    double eff = 2000.0 / static_cast<double>(shortSide);
     return clampDisplayScaleMilli(static_cast<uint32_t>(llround(eff * 1000.0)));
 }
 
@@ -122,11 +122,12 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
     bool landscape = (cw > ch);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
 
     double targetEff = static_cast<double>(targetScaleMilli) / 1000.0;
-    size_t shortTarget = static_cast<size_t>(llround(1680.0 / targetEff));
-    size_t longTarget  = static_cast<size_t>(llround(2520.0 / targetEff));
+    size_t shortTarget = static_cast<size_t>(llround(2000.0 / targetEff));
+    size_t longTarget  = static_cast<size_t>(llround(3200.0 / targetEff));
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
     if (cw == tw && ch == th) return;
@@ -136,26 +137,22 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
     if (!modes) return;
 
     CGDisplayModeRef best = nullptr;
-    double bestDiff = 1e9;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = reinterpret_cast<CGDisplayModeRef>(
             const_cast<void *>(CFArrayGetValueAtIndex(modes, i)));
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
         size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2u) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs(static_cast<double>(w) - static_cast<double>(tw)) +
-                      fabs(static_cast<double>(h) - static_cast<double>(th));
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            best = m;
-        }
+        if (pw != w * 2u || CGDisplayModeGetPixelHeight(m) != h * 2u || w != tw || h != th) continue;
+        if (fabs(CGDisplayModeGetRefreshRate(m) - hz) > 0.5) continue;
+        best = m;
+        break;
     }
-    if (best && bestDiff <= 4.0) {
+    if (best) {
         CGDisplayConfigRef cfg = nullptr;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-            CGConfigureDisplayWithDisplayMode(cfg, d, best, nullptr);
-            CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            CGError err = CGConfigureDisplayWithDisplayMode(cfg, d, best, nullptr);
+            if (err == kCGErrorSuccess) err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            else CGCancelDisplayConfiguration(cfg);
             pluginLog("Align HiDPI mode %zux%zu (target=%u/1000) -> err=%d",
                       CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
                       targetScaleMilli, static_cast<int>(err));

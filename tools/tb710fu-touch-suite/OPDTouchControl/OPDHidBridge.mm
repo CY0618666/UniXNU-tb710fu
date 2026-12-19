@@ -65,6 +65,7 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
     BOOL landscape = (cw > ch);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
 
     size_t shortTarget = (size_t)llround(2000.0 / targetEff);
@@ -78,21 +79,21 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
     if (!modes) return;
 
     CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
         size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) { bestDiff = diff; best = m; }
+        if (pw != w * 2 || CGDisplayModeGetPixelHeight(m) != h * 2 || w != tw || h != th) continue;
+        if (fabs(CGDisplayModeGetRefreshRate(m) - hz) > 0.5) continue;
+        best = m;
+        break;
     }
     if (best) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-            CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-            CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+            if (CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL) == kCGErrorSuccess)
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            else CGCancelDisplayConfiguration(cfg);
         }
     }
     CFRelease(modes);
@@ -203,6 +204,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     int32_t  _displayRotDeg;
     uint32_t _displayScaleMilli;
     dispatch_queue_t _displaySyncQueue;
+    uint64_t _displayGeneration;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
     BOOL     _rotationInFlight;
@@ -323,9 +325,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
-    [self checkKernelOrientPropertyAnimated:NO];
     _displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
-    [self syncDisplayStateToUnlockDaemon];
     [self notifyStateChanged];
 
     __weak __typeof__(self) weakSelf = self;
@@ -605,9 +605,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
-        [s checkKernelOrientPropertyAnimated:NO];
         s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
-        [s syncDisplayStateToUnlockDaemon];
     });
 }
 
@@ -633,6 +631,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)syncDisplayStateToUnlockDaemon {
     if (!isSessionOnConsole() || !_displaySyncQueue) return;
+    ++_displayGeneration;
     int32_t liveDeg = readCurrentDisplayRotationDeg();
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
     uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
@@ -653,14 +652,26 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)reconcileDisplayStateFromUnlockDaemon {
-    if (!isSessionOnConsole()) return;
-    std::string resp;
-    if (!unlockDaemonRpc("{\"cmd\":\"get_display_state\"}", resp)) return;
-    bool present = false;
-    if (!opd_unlock::json_detail::findJsonBool(resp, "present", present) || !present) return;
-    opd_unlock::DisplayAlignState saved;
-    if (!opd_unlock::parseDisplayStateJson(resp, saved)) return;
+    if (!isSessionOnConsole() || !_displaySyncQueue) return;
+    const uint64_t generation = ++_displayGeneration;
+    __weak OPDTouchBridge *weakSelf = self;
+    dispatch_async(_displaySyncQueue, ^{
+        std::string resp;
+        bool present = false;
+        opd_unlock::DisplayAlignState saved{};
+        const bool valid = unlockDaemonRpc("{\"cmd\":\"get_display_state\"}", resp) &&
+            opd_unlock::json_detail::findJsonBool(resp, "present", present) && present &&
+            opd_unlock::parseDisplayStateJson(resp, saved);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            OPDTouchBridge *s = weakSelf;
+            if (!s || generation != s->_displayGeneration || !isSessionOnConsole()) return;
+            if (valid) [s applySavedDisplay:saved];
+            if (!s->_rotationInFlight) [s syncDisplayStateToUnlockDaemon];
+        });
+    });
+}
 
+- (void)applySavedDisplay:(opd_unlock::DisplayAlignState)saved {
     // Respect desktop's authoritative user defaults for lock/autoRotate while honoring saved rotationDeg
     saved.autoRotateEnable  = _cfg.autoRotateEnable ? true : false;
     saved.rotationLocked    = _cfg.rotationLocked ? true : false;
