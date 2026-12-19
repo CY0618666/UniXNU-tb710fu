@@ -1,7 +1,7 @@
 name: macos-gpu-addon
 
 # Manual only: builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
-# NativeAdrenoMetalV2.bundle from caihong's PadNativeMetal driver
+# NativeAdrenoMetalV2.bundle from the pinned UniXNU/NativeMetal driver
 # (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
 # it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
@@ -39,13 +39,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out pinned caihong GPU driver
+      - name: Check out pinned NativeMetal GPU driver
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: breezeczz/UniXNU-caihong
-          ref: cc0a82ec2bb4796e007ac712348a45fdab13546a
-          path: .work/caihong
-          sparse-checkout: drivers/PadNativeMetal
+          repository: UniXNU/NativeMetal
+          ref: 82c2454f2289ec37954a408a5d9f8cbb690046c2
+          path: external/NativeMetal
           persist-credentials: false
 
       - name: Check out pinned UniXNU framework
@@ -85,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(
-            --source .work/caihong/drivers/PadNativeMetal
+            --source external/NativeMetal
             --framework .work/UniXNU
             --mesa-src .work/mesa-src
             --mesa-build .work/mesa-compiler-macos27
