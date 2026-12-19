@@ -58,6 +58,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0018-a750-gmem-linear-composition.patch",
     "patches/native-metal/0019-a750-reuse-viewport.patch",
     "patches/native-metal/0020-air-promoted-half-bitcasts.patch",
+    "patches/native-metal/0021-a750-batch-vfd-writes.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
