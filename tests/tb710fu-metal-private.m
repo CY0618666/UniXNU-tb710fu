@@ -25,9 +25,9 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void slide(device const uint *in [[buffer(0)]],device uint *out [[buffer(1)]],"
         "uint i [[thread_position_in_grid]]) {"
-        " uint a[128]; uint k = in[i];"
-        " for(uint j=0; j<128; ++j) { a[j]=in[(i+j)&255] ^ (j*3u); }"
-        " uint s=0; for(uint j=0; j<32; ++j) { s+=a[k&127]; k=(k*17u+s); }"
+        " uint a[512]; uint k = in[i];"
+        " for(uint j=0; j<512; ++j) { a[j]=in[(i+j)&255] ^ (j*3u); }"
+        " uint s=0; for(uint j=0; j<32; ++j) { s+=a[k&511]; k=(k*17u+s); }"
         " out[i]=s; }";
     id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&err];
     if (!lib) { NSLog(@"library %@", err); return 10; }
@@ -67,7 +67,7 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
             for (uint32_t i=0; i<256; ++i) {
                 uint32_t s=0, k=input[i];
                 for (uint32_t j=0; j<32; ++j) {
-                    uint32_t idx=k&127;
+                    uint32_t idx=k&511;
                     s += input[(i+idx)&255] ^ (idx*3u);
                     k=k*17u+s;
                 }
