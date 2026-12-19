@@ -60,5 +60,66 @@ int main() {
             assert(out == wire && shim.txHave == 0 && shim.txStreamRemain == 0);
         }
     }
+
+    // LE 2M PHY masking (default) vs opt-out (allowLe2mPhy = true).
+    shim.reset();
+    shim.allowLe2mPhy = false;
+    {
+        const uint8_t featEv[] = {
+            0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+            0xff, 0xdf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        uint8_t got[sizeof(featEv)] = {};
+        for (size_t i = 0; i < sizeof(featEv); ++i)
+            got[i] = shim.filterRxByte(shim.rxFramer, featEv[i], true);
+        assert(got[7] == 0xff);
+        assert(got[8] == 0xde);
+        assert(got[9] == 0x01);
+        assert(shim.leFeatPatched);
+    }
+    {
+        // Failed LE_Read_Local_Supported_Features must not be altered.
+        const uint8_t errEv[] = {
+            0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x0c,
+            0xff, 0xdf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (size_t i = 0; i < sizeof(errEv); ++i)
+            assert(shim.filterRxByte(shim.rxFramer, errEv[i], true) == errEv[i]);
+    }
+    {
+        uint8_t defPhy[3] = {0x00, 0x03, 0x02};
+        shim.sanitizeStandardCmd(0x2031, defPhy, sizeof(defPhy));
+        assert(defPhy[1] == 0x01 && defPhy[2] == 0x01);
+
+        uint8_t setPhy[7] = {0x02, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00};
+        shim.sanitizeStandardCmd(0x2032, setPhy, sizeof(setPhy));
+        assert(setPhy[3] == 0x01 && setPhy[4] == 0x01);
+    }
+    {
+        // Remote Features Complete (0x3e/0x04) and PHY Update Complete (0x3e/0x0c) pass through intact.
+        const uint8_t remFeat[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x02, 0x00,
+            0xeb, 0xd1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : remFeat) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+
+        const uint8_t phyUpd[] = {0x04, 0x3e, 0x06, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x01};
+        for (auto b : phyUpd) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+    }
+    shim.reset();
+    shim.allowLe2mPhy = true;
+    {
+        const uint8_t featEv[] = {
+            0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+            0xff, 0xdf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (size_t i = 0; i < sizeof(featEv); ++i)
+            assert(shim.filterRxByte(shim.rxFramer, featEv[i], true) == featEv[i]);
+        assert(!shim.leFeatPatched);
+
+        uint8_t setPhy[7] = {0x02, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00};
+        shim.sanitizeStandardCmd(0x2032, setPhy, sizeof(setPhy));
+        assert(setPhy[3] == 0x02 && setPhy[4] == 0x03);
+    }
     puts("BT shim PASS");
 }
