@@ -254,9 +254,9 @@ struct OPDDisplaySensorsSettingsView: View {
 
             Section("HiDPI 缩放倍率（11.1\" 3200×2000）") {
                 HStack(spacing: 10) {
-                    Button("2.0× 更多空间") { applyHiDpiScale(2.0) }
-                    Button("2.5× 推荐甜点") { applyHiDpiScale(2.5) }
-                    Button("2.625× 更大字体") { applyHiDpiScale(2.625) }
+                    Button("2.0× 标准") { applyHiDpiScale(2.0) }
+                    Button("3.1× 更大") { applyHiDpiScale(3.125) }
+                    Button("3.3× 特大") { applyHiDpiScale(3.333) }
                 }
                 if !scaleStatus.isEmpty {
                     Text(scaleStatus)
@@ -265,12 +265,12 @@ struct OPDDisplaySensorsSettingsView: View {
                 }
             }
 
-            Section("环境光与霍尔传感器") {
-                Toggle("tcs3720 自动亮度", isOn: Binding(
+            Section("环境光与电源行为") {
+                Toggle("STK6B9X 自动亮度", isOn: Binding(
                     get: { telemetry.alsEnable },
                     set: { telemetry.setAlsEnable($0) }
                 ))
-                Toggle("霍尔磁吸皮套合盖息屏", isOn: Binding(
+                Toggle("合盖/电源键休眠（关闭即防休眠只熄屏）", isOn: Binding(
                     get: { telemetry.hallEnable },
                     set: { telemetry.setHallEnable($0) }
                 ))
@@ -286,25 +286,29 @@ struct OPDDisplaySensorsSettingsView: View {
     private func refreshScaleStatus() {
         guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return }
         let w = cur.width, h = cur.height
-        let eff = w > 0 ? 2000.0 / Double(min(w, h)) : 0
+        let eff = min(w, h) > 0 ? 2000.0 / Double(min(w, h)) : 0
         scaleStatus = String(format: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）", w, h, cur.refreshRate, eff)
     }
 
     private func applyHiDpiScale(_ factor: Double) {
         let d = CGMainDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let landscape = cur.width > cur.height
+        let landscape = cur.width >= cur.height
         let (tw, th): (Int, Int)
-        if abs(factor - 2.0) < 0.01 {
-            (tw, th) = landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            (tw, th) = landscape ? (1008, 672) : (672, 1008)
+        if abs(factor - 2.0) < 0.05 {
+            (tw, th) = landscape ? (1600, 1000) : (1000, 1600)
+        } else if abs(factor - 3.125) < 0.05 {
+            (tw, th) = landscape ? (1024, 640) : (640, 1024)
         } else {
-            (tw, th) = landscape ? (960, 640) : (640, 960)
+            (tw, th) = landscape ? (960, 600) : (600, 960)
         }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        guard let best = modes.first(where: { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }) else {
+        let targetHz = cur.refreshRate > 0 ? cur.refreshRate : 144.0
+        let hidpi = modes.filter { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }
+        let best = hidpi.min(by: { abs($0.refreshRate - targetHz) < abs($1.refreshRate - targetHz) })
+            ?? modes.first(where: { $0.width == tw && $0.height == th })
+        guard let best else {
             scaleStatus = "未找到 \(tw)×\(th) HiDPI 模式"
             return
         }
@@ -312,7 +316,7 @@ struct OPDDisplaySensorsSettingsView: View {
         CGBeginDisplayConfiguration(&cfg)
         CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
         let err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        scaleStatus = err == .success ? "已切换至 \(tw)×\(th) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+        scaleStatus = err == .success ? String(format: "已切换至 %zux%zu pt @ %.0f Hz", tw, th, best.refreshRate) : "切换失败 err=\(err.rawValue)"
     }
 }
 

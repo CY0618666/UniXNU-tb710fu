@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
+#include <sys/sysctl.h>
 #include <vector>
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
@@ -231,9 +232,21 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     if (vid == 0x0627 && pid == 0x0001) return YES;
     // Exclude OPPO Pencil 3 BLE HOGP descriptor (F21 double-tap button, not a typing keyboard).
     if (vid == 0x00d2 && pid == 0x0580) return YES;
+    // Exclude Lenovo TB710FU built-in Keys (power/volume, 0x17ef:0x0002) and Stylus (0x17ef:0x0007).
+    if (vid == 0x17ef && (pid == 0x0002 || pid == 0x0007)) return YES;
+    // TB710FU Keyboard (0x17ef:0x0004) is always registered in IORegistry even when Pogo keyboard is detached.
+    if (vid == 0x17ef && pid == 0x0004) {
+        int32_t pogoAttached = 0;
+        size_t sz = sizeof(pogoAttached);
+        if (sysctlbyname("kern.tb710fu_pogo_attached", &pogoAttached, &sz, NULL, 0) != 0 || pogoAttached == 0) {
+            return YES;
+        }
+    }
     CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
     if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
-        if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo) {
+        if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo ||
+            CFStringCompare((CFStringRef)prodRef, CFSTR("TB710FU Keys"), 0) == kCFCompareEqualTo ||
+            CFStringCompare((CFStringRef)prodRef, CFSTR("TB710FU Stylus"), 0) == kCFCompareEqualTo) {
             return YES;
         }
         CFRange penRange = CFStringFind((CFStringRef)prodRef, CFSTR("OPPO Pencil"), kCFCompareCaseInsensitive);
@@ -674,7 +687,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                                 IOHIDReportType type, uint32_t reportID,
                                 uint8_t *report, CFIndex length) {
     (void)result; (void)sender; (void)type;
-    if (reportID != 1u || !report || length < (CFIndex)opd2515_touch::kTouchReportLen) return;
+    if (!report) return;
+    if (!((reportID == 3u && length >= 62) || (reportID == 1u && length >= (CFIndex)opd2515_touch::kTouchReportLen))) return;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     [self handleRawTouchReport:report length:(size_t)length];
 }
@@ -683,32 +697,52 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
 // -----------------------------------------------------------------------------
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
-    (void)length;
     uint32_t mask = 0u;
     int32_t firstX = 0, firstY = 0;
     BOOL haveFirst = NO;
-    for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
-        const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
-        const uint8_t flags = slot[0];
-        if ((flags & opd2515_touch::kFlagTip) != 0u) {
-            mask |= (1u << i);
-            if (!haveFirst) {
-                firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
-                firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
-                haveFirst = YES;
+    BOOL isTb710fu = (report[0] == 3u && length >= 62u);
+    if (isTb710fu) {
+        // TB710FU Touchscreen (0x17ef:0x0001): Report ID 3, 10 slots x 6 bytes [flags, id, x_lo, x_hi, y_lo, y_hi], 0..32767.
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            const uint8_t *slot = report + 1u + i * 6u;
+            if ((slot[0] & 0x01u) != 0u) {
+                mask |= (1u << i);
+                if (!haveFirst) {
+                    firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
+                    firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
+                    haveFirst = YES;
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
+            const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
+            const uint8_t flags = slot[0];
+            if ((flags & opd2515_touch::kFlagTip) != 0u) {
+                mask |= (1u << i);
+                if (!haveFirst) {
+                    firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
+                    firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
+                    haveFirst = YES;
+                }
             }
         }
     }
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
-        uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
-        int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
-        opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
-        opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
-        _lastTouchNormX = (maxX > 0) ? ((double)lx / (double)maxX) : 0.0;
-        _lastTouchNormY = (maxY > 0) ? ((double)ly / (double)maxY) : 0.0;
+        if (isTb710fu) {
+            _lastTouchNormX = (double)firstX / 32767.0;
+            _lastTouchNormY = (double)firstY / 32767.0;
+        } else {
+            int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+            uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
+            int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
+            opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
+            opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
+            _lastTouchNormX = (maxX > 0) ? ((double)lx / (double)maxX) : 0.0;
+            _lastTouchNormY = (maxY > 0) ? ((double)ly / (double)maxY) : 0.0;
+        }
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);
     } else if (prev != 0u && mask == 0u) {
@@ -720,11 +754,11 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 - (void)setupIOKitBridge {
     _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (_touchMgr) {
-        NSDictionary *tMatch = @{
-            @(kIOHIDVendorIDKey):  @(0x27c6),
-            @(kIOHIDProductIDKey): @(0x9966),
-        };
-        IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
+        NSArray *tMatches = @[
+            @{ @(kIOHIDVendorIDKey): @(0x17ef), @(kIOHIDProductIDKey): @(0x0001) },
+            @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9966) },
+        ];
+        IOHIDManagerSetDeviceMatchingMultiple(_touchMgr, (__bridge CFArrayRef)tMatches);
         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
         IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
         IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
@@ -768,26 +802,28 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 
 - (void)attachIORegistryInterest {
     if (_interestNotif) return;
-    CFMutableDictionaryRef matching = IOServiceMatching("Opd2515TouchHid");
-    if (!matching) return;
-    io_iterator_t iter = 0;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) != KERN_SUCCESS) return;
-
-    io_service_t svc = 0;
-    while ((svc = IOIteratorNext(iter)) != 0) {
-        CFNumberRef pid = (CFNumberRef)IORegistryEntryCreateCFProperty(svc, CFSTR("ProductID"), kCFAllocatorDefault, 0);
-        int pidVal = 0;
-        if (pid && CFGetTypeID(pid) == CFNumberGetTypeID()) {
-            CFNumberGetValue(pid, kCFNumberIntType, &pidVal);
+    const char *classes[2] = { "Tb710fuHidDevice", "Opd2515TouchHid" };
+    for (int ci = 0; ci < 2 && !_ctrlService; ++ci) {
+        CFMutableDictionaryRef matching = IOServiceMatching(classes[ci]);
+        if (!matching) continue;
+        io_iterator_t iter = 0;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) != KERN_SUCCESS) continue;
+        io_service_t svc = 0;
+        while ((svc = IOIteratorNext(iter)) != 0) {
+            CFNumberRef pid = (CFNumberRef)IORegistryEntryCreateCFProperty(svc, CFSTR("ProductID"), kCFAllocatorDefault, 0);
+            int pidVal = 0;
+            if (pid && CFGetTypeID(pid) == CFNumberGetTypeID()) {
+                CFNumberGetValue(pid, kCFNumberIntType, &pidVal);
+            }
+            if (pid) CFRelease(pid);
+            if (pidVal == 0x9969) {
+                _ctrlService = svc;
+                break;
+            }
+            IOObjectRelease(svc);
         }
-        if (pid) CFRelease(pid);
-        if (pidVal == 0x9969) {
-            _ctrlService = svc;
-            break;
-        }
-        IOObjectRelease(svc);
+        IOObjectRelease(iter);
     }
-    IOObjectRelease(iter);
 
     if (_ctrlService) {
         _notifyPort = IONotificationPortCreate(kIOMainPortDefault);

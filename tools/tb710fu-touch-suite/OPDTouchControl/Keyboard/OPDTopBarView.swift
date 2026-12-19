@@ -20,6 +20,7 @@ protocol OPDTopBarDelegate: AnyObject {
     func topBarDidTapPreeditRaw()
     func topBarDidToggleCandidateGrid()
     func topBarDidRequestMoreCandidates()
+    func topBarDidDragPanel(deltaScreen: NSPoint, ended: Bool)
 }
 
 @MainActor
@@ -128,6 +129,8 @@ final class OPDTopBarView: NSView {
     private var pressedPreedit: Bool = false
     private var pressedExpand: Bool = false
     private var isDraggingCandidates: Bool = false
+    private var isDraggingPanel: Bool = false
+    private var panelDragLastScreenPt: NSPoint = .zero
     private var dragStartPt: NSPoint = .zero
     private var dragLastX: CGFloat = 0
     private var lastDirectTouchTime: CFTimeInterval = 0
@@ -141,6 +144,7 @@ final class OPDTopBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
 
@@ -263,10 +267,16 @@ final class OPDTopBarView: NSView {
         handlePointerUp(at: convert(event.locationInWindow, from: nil), cancelled: false)
     }
 
+    private func screenPoint(forLocal pt: NSPoint) -> NSPoint {
+        guard let win = window else { return pt }
+        return win.convertPoint(toScreen: convert(pt, to: nil))
+    }
+
     private func handlePointerDown(at pt: NSPoint) {
         dragStartPt = pt
         dragLastX = pt.x
         isDraggingCandidates = false
+        isDraggingPanel = false
         pressedID = nil
         pressedCandidateIdx = nil
         pressedPreedit = false
@@ -282,16 +292,40 @@ final class OPDTopBarView: NSView {
                 if let hit = laidOutCandidates.first(where: { localX >= $0.frame.minX && localX <= $0.frame.maxX }) {
                     pressedCandidateIdx = hit.index
                 }
+            } else {
+                isDraggingPanel = true
+                panelDragLastScreenPt = screenPoint(forLocal: pt)
             }
         } else {
             if let hit = laidOutItems.first(where: { $0.frame.contains(pt) }) {
                 pressedID = hit.item.id
+                panelDragLastScreenPt = screenPoint(forLocal: pt)
+            } else {
+                isDraggingPanel = true
+                panelDragLastScreenPt = screenPoint(forLocal: pt)
             }
         }
         needsDisplay = true
     }
 
     private func handlePointerMove(to pt: NSPoint) {
+        if isDraggingPanel {
+            let sp = screenPoint(forLocal: pt)
+            let delta = NSPoint(x: sp.x - panelDragLastScreenPt.x, y: sp.y - panelDragLastScreenPt.y)
+            panelDragLastScreenPt = sp
+            delegate?.topBarDidDragPanel(deltaScreen: delta, ended: false)
+            return
+        }
+        if !candidateState.isComposing && hypot(pt.x - dragStartPt.x, pt.y - dragStartPt.y) > 10.0 {
+            pressedID = nil
+            isDraggingPanel = true
+            let sp = screenPoint(forLocal: pt)
+            let delta = NSPoint(x: sp.x - panelDragLastScreenPt.x, y: sp.y - panelDragLastScreenPt.y)
+            panelDragLastScreenPt = sp
+            delegate?.topBarDidDragPanel(deltaScreen: delta, ended: false)
+            needsDisplay = true
+            return
+        }
         guard candidateState.isComposing, candidateClipRect.insetBy(dx: 0, dy: -8).contains(dragStartPt) else { return }
         let dx = pt.x - dragLastX
         dragLastX = pt.x
@@ -310,13 +344,19 @@ final class OPDTopBarView: NSView {
     }
 
     private func handlePointerUp(at pt: NSPoint, cancelled: Bool) {
+        let wasDraggingPanel = isDraggingPanel
         defer {
             pressedID = nil
             pressedCandidateIdx = nil
             pressedPreedit = false
             pressedExpand = false
             isDraggingCandidates = false
+            isDraggingPanel = false
             needsDisplay = true
+        }
+        if wasDraggingPanel {
+            delegate?.topBarDidDragPanel(deltaScreen: .zero, ended: true)
+            return
         }
         guard !cancelled else { return }
 

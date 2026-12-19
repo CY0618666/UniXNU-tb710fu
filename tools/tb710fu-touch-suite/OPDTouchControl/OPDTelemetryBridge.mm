@@ -3,6 +3,8 @@
 
 #import "OPDTelemetryBridge.h"
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/IOKitLib.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include "Opd2515TelemetryProto.h"
@@ -336,16 +338,80 @@ static const char *const kTsensNames[49] = {
         }
         s.smmuCbFsr = cbs;
     } else {
-        s.kernelAvailable = NO;
-        s.dpuRefreshHz = 120;
-        s.alsLux = -1;
-        s.imuOrient = -1;
+        // TB710FU native telemetry path (kern.tb710fu_* + IOPMPowerSource + CoreGraphics)
+        int32_t tbCheck = 0; size_t tbSz = sizeof(tbCheck);
+        BOOL isTb = (sysctlbyname("kern.tb710fu_brightness", &tbCheck, &tbSz, NULL, 0) == 0);
+        s.kernelAvailable = isTb;
+        struct timeval bt = {}; size_t btSz = sizeof(bt);
+        if (sysctlbyname("kern.boottime", &bt, &btSz, NULL, 0) == 0 && bt.tv_sec > 0) {
+            time_t nowSec = time(NULL);
+            if (nowSec > bt.tv_sec) s.uptimeMs = (uint64_t)(nowSec - bt.tv_sec) * 1000ULL;
+        }
         s.tsensHotIdx = 0xFF;
         s.chgLimitPct = 80;
         s.tsensSensorsC = @[];
         s.smmuCbFsr = @[@(OPD_SMMU_FSR_UNAVAILABLE), @(OPD_SMMU_FSR_UNAVAILABLE), @(OPD_SMMU_FSR_UNAVAILABLE),
                         @(OPD_SMMU_FSR_UNAVAILABLE), @(OPD_SMMU_FSR_UNAVAILABLE), @(OPD_SMMU_FSR_UNAVAILABLE),
                         @(OPD_SMMU_FSR_UNAVAILABLE)];
+        if (isTb) {
+            CGDisplayModeRef dm = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            double hz = dm ? CGDisplayModeGetRefreshRate(dm) : 144.0;
+            if (dm) CGDisplayModeRelease(dm);
+            s.dpuDirectLive = YES;
+            s.dpuRefreshHz = (hz > 1.0) ? (uint32_t)llround(hz) : 144;
+            s.displayRotDeg = (int32_t)llround(CGDisplayRotation(CGMainDisplayID()));
+            int32_t bl = 0; size_t blSz = sizeof(bl);
+            if (sysctlbyname("kern.tb710fu_brightness", &bl, &blSz, NULL, 0) == 0) {
+                s.blPct = (bl > 100) ? (uint32_t)((bl * 100) / 4095) : (uint32_t)(bl < 0 ? 0 : bl);
+            }
+            int32_t alsEn = 0; size_t aeSz = sizeof(alsEn);
+            if (sysctlbyname("kern.tb710fu_auto_brightness", &alsEn, &aeSz, NULL, 0) == 0) s.alsAutoOn = (alsEn != 0);
+            int32_t mlux = -1; size_t lxSz = sizeof(mlux);
+            if (sysctlbyname("kern.tb710fu_als_lux", &mlux, &lxSz, NULL, 0) == 0 && mlux >= 0) {
+                s.alsLux = mlux / 1000;
+            } else {
+                s.alsLux = -1;
+            }
+            int32_t orient = -1; size_t orSz = sizeof(orient);
+            if (sysctlbyname("kern.tb710fu_orientation", &orient, &orSz, NULL, 0) == 0) s.imuOrient = orient; else s.imuOrient = -1;
+            char accBuf[64] = {0}; size_t accSz = sizeof(accBuf) - 1;
+            if (sysctlbyname("kern.tb710fu_accel", accBuf, &accSz, NULL, 0) == 0) {
+                int ax = 0, ay = 0, az = 0;
+                if (sscanf(accBuf, "%d,%d,%d", &ax, &ay, &az) == 3) {
+                    s.accelX = ax; s.accelY = ay; s.accelZ = az;
+                }
+            }
+            int32_t cov = 0; size_t covSz = sizeof(cov);
+            if (sysctlbyname("kern.tb710fu_cover_closed", &cov, &covSz, NULL, 0) == 0) s.hallClosed = (cov != 0);
+            int32_t ns = 0; size_t nsSz = sizeof(ns);
+            if (sysctlbyname("kern.tb710fu_no_sleep", &ns, &nsSz, NULL, 0) == 0) s.hallEnable = (ns == 0);
+            s.rtcValid = YES;
+            // Read live battery telemetry from Tb710fuBattery (IOPMPowerSource)
+            io_service_t pwr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+            if (pwr) {
+                CFMutableDictionaryRef props = NULL;
+                if (IORegistryEntryCreateCFProperties(pwr, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+                    NSDictionary *d = (__bridge_transfer NSDictionary *)props;
+                    s.batValid = YES;
+                    s.socPct = [d[@"CurrentCapacity"] unsignedIntValue];
+                    s.vbatMv = [d[@"Voltage"] intValue];
+                    int64_t rawMa = [d[@"InstantAmperage"] longLongValue];
+                    s.ibatMa = (int32_t)rawMa;
+                    s.powerMw = (int32_t)(((int64_t)s.vbatMv * llabs(rawMa)) / 1000LL);
+                    s.batTempC = [d[@"Temperature"] doubleValue] / 100.0;
+                    s.usbOnline = [d[@"ExternalConnected"] boolValue];
+                    BOOL isChg = [d[@"IsCharging"] boolValue];
+                    s.dischg = (!isChg && !s.usbOnline) || (rawMa < 0);
+                    s.vbusMv = [d[@"Tb710fuUsbInputVoltageMv"] intValue];
+                    if (s.batTempC > 0.1) s.tsensMaxC = s.batTempC;
+                }
+                IOObjectRelease(pwr);
+            }
+        } else {
+            s.dpuRefreshHz = 120;
+            s.alsLux = -1;
+            s.imuOrient = -1;
+        }
     }
 
     double cpuTot = 0.0;
@@ -389,6 +455,36 @@ static const char *const kTsensNames[49] = {
                     }
                     obj.kv = kvs;
                     [list addObject:obj];
+                }
+                _latestSubsystems = list;
+            } else if (s.kernelAvailable) {
+                // Populate TB710FU native subsystem cards
+                NSMutableArray<OPDSubsysEntry *> *list = [NSMutableArray array];
+                auto addSub = ^(NSString *sid, NSString *name, uint8_t cat, NSString *summary) {
+                    OPDSubsysEntry *obj = [[OPDSubsysEntry alloc] init];
+                    obj.subsysId = sid; obj.name = name; obj.category = cat; obj.health = 0;
+                    obj.smmuCb = 0xFF; obj.smmuFsr = OPD_SMMU_FSR_UNAVAILABLE;
+                    obj.summary = summary ?: @"OK"; obj.kv = @[];
+                    [list addObject:obj];
+                };
+                addSub(@"display", @"DPU 144Hz 面板", 1,
+                       [NSString stringWithFormat:@"3200×2000 @ %u Hz · 旋转 %d° · 背光 %u%%", s.dpuRefreshHz, s.displayRotDeg, s.blPct]);
+                addSub(@"battery", @"Tb710fuBattery", 2,
+                       [NSString stringWithFormat:@"%u%% · %d mV · %d mA · %.1f °C", s.socPct, s.vbatMv, s.ibatMa, s.batTempC]);
+                addSub(@"touch", @"Novatek NT36532 / HID", 3,
+                       @"TB710FU Touchscreen (0x17ef:0x0001) + VirtualTrackpad (0x27c6:0x9969)");
+                int32_t ns = 0, dtw = 0, pen = 0, pogo = 0; size_t isz = sizeof(int32_t);
+                sysctlbyname("kern.tb710fu_no_sleep", &ns, &isz, NULL, 0);
+                sysctlbyname("kern.tb710fu_double_tap_wake", &dtw, &isz, NULL, 0);
+                sysctlbyname("kern.tb710fu_pen", &pen, &isz, NULL, 0);
+                sysctlbyname("kern.tb710fu_pogo_attached", &pogo, &isz, NULL, 0);
+                addSub(@"power", @"电源与外设控制", 2,
+                       [NSString stringWithFormat:@"防休眠=%d · 双击亮屏=%d · 手写笔=%d · Pogo=%d", ns, dtw, pen, pogo]);
+                addSub(@"sensors", @"STK6B9X 环境光 / IMU", 3,
+                       [NSString stringWithFormat:@"自动亮度=%d · %d lux · 方向=%d", s.alsAutoOn ? 1 : 0, s.alsLux, s.imuOrient]);
+                char camBuf[256] = {0}; size_t camSz = sizeof(camBuf) - 1;
+                if (sysctlbyname("kern.tb710fu_cam_status", camBuf, &camSz, NULL, 0) == 0) {
+                    addSub(@"camera", @"CamSS 摄像头", 4, [NSString stringWithUTF8String:camBuf]);
                 }
                 _latestSubsystems = list;
             }
@@ -444,12 +540,27 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     return sysctlbyname(name, NULL, NULL, &v, sizeof(v)) == 0;
 }
 
-- (BOOL)readAlsEnable { return readSysctlInt("kern.opd2515.als_enable", 0) != 0; }
-- (BOOL)setAlsEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.als_enable", enable ? 1 : 0); }
+- (BOOL)readAlsEnable {
+    int32_t v = readSysctlInt("kern.opd2515.als_enable", -1);
+    if (v >= 0) return v != 0;
+    return readSysctlInt("kern.tb710fu_auto_brightness", 0) != 0;
+}
+- (BOOL)setAlsEnable:(BOOL)enable {
+    if (writeSysctlInt("kern.opd2515.als_enable", enable ? 1 : 0)) return YES;
+    return writeSysctlInt("kern.tb710fu_auto_brightness", enable ? 1 : 0);
+}
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
-- (BOOL)readHallEnable { return readSysctlInt("kern.opd2515.hall_enable", 0) != 0; }
-- (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
+- (BOOL)readHallEnable {
+    int32_t v = readSysctlInt("kern.opd2515.hall_enable", -1);
+    if (v >= 0) return v != 0;
+    // On TB710FU: hallEnable=YES means normal sleep on cover/power; NO means kern.tb710fu_no_sleep=1.
+    return readSysctlInt("kern.tb710fu_no_sleep", 0) == 0;
+}
+- (BOOL)setHallEnable:(BOOL)enable {
+    if (writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0)) return YES;
+    return writeSysctlInt("kern.tb710fu_no_sleep", enable ? 0 : 1);
+}
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 

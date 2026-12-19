@@ -233,7 +233,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
         daemonReachable = true
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
         autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
-        if let u = resp["username"] as? String, !u.isEmpty { username = u }
+        let vaultPresent = (resp["vaultPresent"] as? Bool) ?? false
+        if vaultPresent, let u = resp["username"] as? String, !u.isEmpty { username = u }
+        else if username.isEmpty { username = NSUserName() }
         pinEnabled = (resp["pinEnabled"] as? Bool) ?? false
         pinLength = (resp["pinLength"] as? Int) ?? 4
         patternEnabled = (resp["patternEnabled"] as? Bool) ?? false

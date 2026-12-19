@@ -231,14 +231,18 @@ private struct OPDKeyboardGlassBackdrop: View {
 
     private func glassCard(tint: Color, stroke: Color) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let sheen = LinearGradient(
+            colors: [Color.white.opacity(isDark ? 0.10 : 0.32), Color.clear],
+            startPoint: .top,
+            endPoint: .bottom
+        )
         return ZStack {
-            // Luminance-stabilizing backing ensures >= 4.5:1 readability even over pure white / saturated icons
+            // Clean solid/translucent frosted card (avoids CABackdropLayer .glassEffect
+            // tile-striping artifacts on Adreno Metal behind high-frequency key redraws).
             shape.fill(tint)
-            shape
-                .fill(Color.clear)
-                .glassEffect(.regular.tint(tint.opacity(0.65)), in: shape)
+            shape.fill(sheen)
         }
-        .shadow(color: Color.black.opacity(isFloating ? 0.36 : 0.18), radius: isFloating ? 18 : 8, x: 0, y: isFloating ? 8 : 2)
+        .shadow(color: Color.black.opacity(isFloating ? 0.32 : 0.16), radius: isFloating ? 14 : 6, x: 0, y: isFloating ? 6 : 2)
         .overlay(shape.strokeBorder(stroke, lineWidth: 0.75))
     }
 }
@@ -826,6 +830,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
             dismissPopover()
+            customDockedOrigin = nil
             UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
             let floating = (presentationMode == .floating)
             keyView.isCompactFloating = floating
@@ -946,6 +951,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var edgeCapsuleHost: NSHostingView<OPDEdgeCapsuleView>?
 
     private var floatingOrigin: NSPoint?
+    private var customDockedOrigin: NSPoint?
     private var customCapsuleOrigin: NSPoint?
     private var lastRectSyncTime: CFTimeInterval = 0
     private var effectiveDark: Bool = true
@@ -1727,9 +1733,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let w = min(vf.width - marginX * 2, 1180)
             let rawH = sf.height * 0.34
             let h = min(max(rawH, 240), min(336, sf.height * 0.37))
-            let x = sf.midX - w * 0.5
-            let y = sf.minY + marginBottom
-            return NSRect(x: round(x), y: round(y), width: round(w), height: round(h))
+            var origin = customDockedOrigin ?? NSPoint(x: sf.midX - w * 0.5, y: sf.minY + marginBottom)
+            origin.x = min(max(origin.x, sf.minX + 4), sf.maxX - w - 4)
+            origin.y = min(max(origin.y, sf.minY + 4), vf.maxY - h - 4)
+            return NSRect(x: round(origin.x), y: round(origin.y), width: round(w), height: round(h))
         } else {
             // Docked full-width iPadOS keyboard: 30%..35% screen height across 2.0x / 2.5x / 2.625x & portrait/landscape
             let marginX: CGFloat = 6
@@ -1737,9 +1744,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let w = min(vf.width - marginX * 2, 980)
             let rawH = sf.height * 0.335
             let h = min(max(rawH, 236), min(336, sf.height * 0.36))
-            let x = sf.midX - w * 0.5
-            let y = sf.minY + marginBottom
-            return NSRect(x: round(x), y: round(y), width: round(w), height: round(h))
+            var origin = customDockedOrigin ?? NSPoint(x: sf.midX - w * 0.5, y: sf.minY + marginBottom)
+            origin.x = min(max(origin.x, sf.minX + 4), sf.maxX - w - 4)
+            origin.y = min(max(origin.y, sf.minY + 4), vf.maxY - h - 4)
+            return NSRect(x: round(origin.x), y: round(origin.y), width: round(w), height: round(h))
         }
     }
 
@@ -2069,6 +2077,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         imeIPC?.send(.pageChange(delta: 1))
     }
 
+    func topBarDidDragPanel(deltaScreen: NSPoint, ended: Bool) {
+        keyboardViewDidDragFloating(deltaScreen: deltaScreen, ended: ended)
+    }
+
     func keyboardViewDidTypeUnicodeText(_ text: String) {
         guard !text.isEmpty, let src = CGEventSource(stateID: .hidSystemState) else { return }
         let units = Array(text.utf16)
@@ -2166,14 +2178,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool) {
-        guard presentationMode == .floating else { return }
         let scr = NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
         var f = panel.frame
         f.origin.x = min(max(f.origin.x + deltaScreen.x, sf.minX + 4), sf.maxX - f.width - 4)
         f.origin.y = min(max(f.origin.y + deltaScreen.y, sf.minY + 4), vf.maxY - f.height - 4)
-        floatingOrigin = f.origin
+        if presentationMode == .floating {
+            floatingOrigin = f.origin
+        } else {
+            customDockedOrigin = f.origin
+        }
         panel.setFrameOrigin(NSPoint(x: round(f.origin.x), y: round(f.origin.y)))
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: ended)
     }

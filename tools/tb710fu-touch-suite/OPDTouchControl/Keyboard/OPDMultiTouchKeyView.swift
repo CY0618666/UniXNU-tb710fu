@@ -356,6 +356,7 @@ final class OPDMultiTouchKeyView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
         wantsRestingTouches = false
@@ -627,7 +628,7 @@ final class OPDMultiTouchKeyView: NSView {
             switch phase {
             case .began:
                 recentlyEndedDirectIDs.removeValue(forKey: tid)
-                if isCompactFloating && grabberRect.contains(pt) {
+                if (isCompactFloating && grabberRect.contains(pt)) || (contacts.isEmpty && cellAt(pt) == nil) {
                     isDraggingGrabber = true
                     grabberLastScreenPt = screenPoint(forLocal: pt)
                     continue
@@ -672,7 +673,7 @@ final class OPDMultiTouchKeyView: NSView {
         if !contacts.isEmpty && contacts[mouseID] == nil { return }
         if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
         let pt = convert(event.locationInWindow, from: nil)
-        if isCompactFloating && grabberRect.contains(pt) {
+        if (isCompactFloating && grabberRect.contains(pt)) || (contacts.isEmpty && cellAt(pt) == nil) {
             isDraggingGrabber = true
             grabberLastScreenPt = NSEvent.mouseLocation
             return
@@ -1529,7 +1530,8 @@ final class OPDMultiTouchKeyView: NSView {
     // MARK: - Visual Hold & Callout Helpers
 
     private func invalidateKeyRect(_ rect: NSRect) {
-        setNeedsDisplay(rect.insetBy(dx: -3.0, dy: -3.0))
+        _ = rect
+        needsDisplay = true
     }
 
     private func scheduleVisualHoldCleanup() {
@@ -1596,41 +1598,20 @@ final class OPDMultiTouchKeyView: NSView {
         let shiftEngaged = isShiftVisuallyEngaged()
         let cmdEngaged = isCmdVisuallyEngaged()
 
-        if let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) {
-            ctx.saveGState()
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1.0, y: -1.0)
-            ctx.draw(baseImg, in: bounds)
-            ctx.restoreGState()
-
-            if !cursorTrackpadActive && (!pressedIDs.isEmpty || !flickedIDs.isEmpty || !chordTargets.isEmpty) {
-                for cell in cells {
-                    let isP = pressedIDs.contains(cell.spec.id)
-                    let isF = flickedIDs.contains(cell.spec.id)
-                    let isCT = chordTargets.contains(cell.spec.id)
-                    if !isP && !isF && !isCT { continue }
-                    if !cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) { continue }
-                    ctx.saveGState()
-                    ctx.setBlendMode(.clear)
-                    ctx.fill(cell.frame.insetBy(dx: -1.5, dy: -1.5))
-                    ctx.restoreGState()
-                    drawKeyCell(cell, isPressed: isP, isFlicking: isF, isChordTarget: isCT, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
-                }
-            }
-        } else {
-            for cell in cells where cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) {
-                drawKeyCell(
-                    cell,
-                    isPressed: !cursorTrackpadActive && pressedIDs.contains(cell.spec.id),
-                    isFlicking: !cursorTrackpadActive && flickedIDs.contains(cell.spec.id),
-                    isChordTarget: !cursorTrackpadActive && chordTargets.contains(cell.spec.id),
-                    shiftEngaged: shiftEngaged,
-                    cmdEngaged: cmdEngaged,
-                    in: ctx
-                )
-            }
-            drawGrabberIfNeeded()
+        // Render directly into the view context (avoids offscreen RGBA CGImage swizzle
+        // and partial-rect .clear blend mode tile striping on Adreno Metal).
+        for cell in cells {
+            drawKeyCell(
+                cell,
+                isPressed: !cursorTrackpadActive && pressedIDs.contains(cell.spec.id),
+                isFlicking: !cursorTrackpadActive && flickedIDs.contains(cell.spec.id),
+                isChordTarget: !cursorTrackpadActive && chordTargets.contains(cell.spec.id),
+                shiftEngaged: shiftEngaged,
+                cmdEngaged: cmdEngaged,
+                in: ctx
+            )
         }
+        drawGrabberIfNeeded()
 
         if cursorTrackpadActive {
             drawCursorTrackpadHUD(in: ctx)
