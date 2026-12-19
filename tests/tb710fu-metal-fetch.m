@@ -6,6 +6,19 @@
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <unistd.h>
+
+static void memorySample(int draws) {
+    vm_statistics64_data_t v = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    host_t host = mach_host_self();
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "host_statistics64: %d\n", kr); exit(17); }
+    printf("memory draws=%d wired=%llu\n", draws, (unsigned long long)v.wire_count * vm_page_size);
+}
+
 
 @interface NSObject (NativePort)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -55,7 +68,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
     id<MTLCommandQueue> q = [dev newCommandQueue];
     if (!tex || !q) return 9;
-    for (int trial=0; trial<6; ++trial) { @autoreleasepool {
+    // Optional cold-start, threshold and expiry checks. Continue presenting
+    // one-draw frames for six seconds after the first larger submission.
+    BOOL sample = getenv("TB710FU_FETCH_MEMORY") != NULL;
+    for (int step=0; step<(sample ? 33 : 6); ++step) { @autoreleasepool {
+        int trial = step<6 ? step : (step==32 ? 5 : 0);
+        if (step>=6) usleep(250000);
         if (IOSurfaceLock(surf, 0, NULL)) return 10;
         uint32_t *pixels = IOSurfaceGetBaseAddress(surf);
         for (NSUInteger i=0; i<w*h; ++i) pixels[i]=0xff00ff00u;
@@ -75,9 +93,11 @@ int main(int argc, char **argv) { @autoreleasepool {
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc endEncoding];
+        if (sample && !step) memorySample(0);
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"command %@",cb.error); return 13; }
+        if (sample) memorySample(trial+1);
         if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL)) return 14;
         pixels = IOSurfaceGetBaseAddress(surf);
         NSUInteger mismatch=0;
