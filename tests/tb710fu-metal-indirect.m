@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build for arm64e. DRIVER [frames [rebind]] exercises a 20-tile RGBA8 + D32F pass.
+// Build for arm64e. DRIVER [frames [rebind|offset|mixed]] exercises a 20-tile RGBA8 + D32F pass.
 // Each indirect record covers a different 80x80 square. Read back the entire grid.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -62,8 +62,14 @@ static id<MTLTexture> target(id<MTLDevice> dev, MTLPixelFormat format) {
     td.storageMode = MTLStorageModePrivate;
     return [dev newTextureWithDescriptor:td];
 }
+static int shiftAt(int i) { return i+1 < N ? ((i/7)&1) : 0; }
+static BOOL directFirst(int i) { return i%17 == 5 && i+1 < N && i%Cols != 0; }
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 2 || argc > 4) return 64;
+    BOOL rebind = argc == 4 && !strcmp(argv[3], "rebind");
+    BOOL offset = argc == 4 && !strcmp(argv[3], "offset");
+    BOOL mixed = argc == 4 && !strcmp(argv[3], "mixed");
+    if (argc == 4 && !rebind && !offset && !mixed) return 64;
     int frames = argc > 2 ? atoi(argv[2]) : 3;
     if (frames < 1 || frames > 2000) return 64;
     if (!dlopen(argv[1], RTLD_NOW | RTLD_LOCAL)) { fprintf(stderr, "%s\n",dlerror()); return 1; }
@@ -139,11 +145,20 @@ int main(int argc, char **argv) { @autoreleasepool {
         [enc setRenderPipelineState:ps];
         [enc setDepthStencilState:ds];
         for (int i=0;i<N;++i) {
-            if (argc==4 || i==0) {
+            if (rebind || i==0) {
                 [enc setVertexBuffer:pos offset:0 atIndex:0];
                 [enc setVertexBuffer:rg offset:0 atIndex:1];
             }
             if (i%Cols==0) [enc setScissorRect:(MTLScissorRect){0,(NSUInteger)(i/Cols*Side),W,Side}];
+            if (offset && i && shiftAt(i) != shiftAt(i-1)) {
+                [enc setVertexBufferOffset:32*shiftAt(i) atIndex:1];
+            }
+            if (mixed && directFirst(i)) {
+                // The direct draw has the same depth and a different color.
+                // With CompareLess it must win, including when queued in a run.
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                    indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:4*i baseInstance:i+1];
+            }
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
                 indexBuffer:ib indexBufferOffset:0 indirectBuffer:args indirectBufferOffset:i*sizeof(*a)];
         }
@@ -177,7 +192,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         unsigned errors = 0;
         for (int y=0;y<H;++y) for (int x=0;x<W;++x) {
             int i = (y/Side)*Cols + x/Side;
-            uint32_t want = i%73 && i%97 ? (0xffff0000u | (i&1 ? 255u : 0u) | (i&2 ? 65280u : 0u)) : 0xff000000u;
+            BOOL direct = mixed && directFirst(i);
+            int c = i + (offset ? shiftAt(i) : direct);
+            uint32_t want = direct || (i%73 && i%97)
+                ? (0xffff0000u | (c&1 ? 255u : 0u) | (c&2 ? 65280u : 0u)) : 0xff000000u;
             if (p[y*W+x]!=want && !errors++) fprintf(stderr,"first (%d,%d) got %08x want %08x\n",x,y,p[y*W+x],want);
         }
         printf("mismatch=%u/%u\n",errors,W*H);
