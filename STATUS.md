@@ -23,9 +23,10 @@
 
 - **Platform Standby & Single-Press Wake (`platform-sleep=1` default)**: `0025-tb710fu-platform-sleep.patch` + `Tb710fuArmCpu` (`071fc8e`, 20 ms PON standby tick matching `Tb710fuWakeFilter`, LPI EOIR1/storm handling) + `Tb710fuInput` PON/Hall-cover wake with immediate `DarkWake → FullWake` `requestUserActive` promotion on `gKeyResume` (single power-button press wakes display directly; pass `platform-sleep=0` to disable).
 
-## Hardware trials on exp/pl255-minecraft-results
+## Hardware trials through exp/pl262-audio-state
 
-- PL241 kernel `a2df3b6` + PL254 driver `6476fe0` built locally, B-slot read back and booted on macOS 27.3. [NativeMetal main comparison and remaining issues](docs/MINECRAFT_AND_UI.md). Full PM4 and nine image comparisons pass. The full-resolution Java 26.4.1 scene is GPU-bound.
+- PL241 kernel `a2df3b6` + PL261 driver `e63b1fa` built on the tablet. Full PM4 and nine image comparisons pass. [Java 26.4.1 at 3200×2000](docs/MINECRAFT_AND_UI.md) averaged 53.74 → 56.90 FPS across two runs per setting with A750 indirect batching. GPU utilization remains high.
+- PL262 [speaker HAL](docs/AUDIO_AW88461_ADSP.md) `b5a798d` booted on macOS 27.3 after B-slot readback. A normal reboot restored 12.5% volume and mute before login. Silent playback kept the final 0% and mute settings.
 - Dynamic wallpaper retained. Cold login can still show black before Aerials is ready. BlueTool power changes still spend about five seconds waiting for Wi-Fi vendor discovery. Intermittent in-game flashing remains unconfirmed.
 
 ## Open / Disabled by Default
