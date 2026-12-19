@@ -65,6 +65,10 @@ int tb710fu_torch_set_ma(int ma);
 int tb710fu_double_tap_wake_get(void);
 void tb710fu_double_tap_wake_set(int enabled);
 
+/* Keep-awake / no-sleep mode (0/1): screen off only, skip deep standby sleep. */
+int tb710fu_no_sleep_get(void);
+void tb710fu_no_sleep_set(int enabled);
+
 /* Active stylus (Lenovo Tab Pen Plus) enable (0/1). */
 int tb710fu_pen_get(void);
 void tb710fu_pen_set(int enabled);

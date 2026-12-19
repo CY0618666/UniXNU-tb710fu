@@ -176,7 +176,17 @@ static void syncBatteryKeepAwake(void) {
     }
 
     int enabled = readFlag(kNoSleepPath, 0);
-    BOOL shouldHold = (enabled != 0) && isOnBatteryPower();
+    int curNoSleep = -1;
+    size_t szNoSleep = sizeof(curNoSleep);
+    if (sysctlbyname("kern.tb710fu_no_sleep", &curNoSleep, &szNoSleep, NULL, 0) == 0) {
+        if ((curNoSleep != 0 ? 1 : 0) != enabled) {
+            int val = enabled ? 1 : 0;
+            if (sysctlbyname("kern.tb710fu_no_sleep", NULL, NULL, &val, sizeof(val)) == 0) {
+                NSLog(@"tb710fu-autorotate: set kern.tb710fu_no_sleep -> %d", val);
+            }
+        }
+    }
+    BOOL shouldHold = (enabled != 0);
     if (shouldHold && gBatteryKeepAwakeID == kIOPMNullAssertionID) {
         IOReturn kr = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleSystemSleep,

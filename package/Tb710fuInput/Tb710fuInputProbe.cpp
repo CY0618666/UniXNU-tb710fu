@@ -42,6 +42,8 @@
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -331,6 +333,7 @@ volatile uint32_t gCoverOpens = 0u;
 volatile int32_t  gTorchMa = 0;
 volatile uint64_t gTorchDeadlineNs = 0u;
 volatile int32_t  gDtwEnabled = 1;
+volatile int32_t  gNoSleepEnabled = 0;
 volatile uint32_t gDtwWakes = 0u;
 volatile uint32_t gTouchReady = 0u;
 volatile uint32_t gKeysReady = 0u;
@@ -2391,14 +2394,18 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         (void)tb710fu_backlight_power(false);
+        if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+    } else if (message == kIOMessageSystemWillNotSleep) {
+        if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -2506,6 +2513,7 @@ void keys_loop(void)
         const uint64_t now = now_ns();
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
@@ -2555,10 +2563,11 @@ void keys_loop(void)
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
             if (!tb710fu_backlight_is_off()) {
-                TB710FU_LOG("keys: power short-press -> backlight OFF\n");
+                const bool noSleep = __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0;
+                TB710FU_LOG("keys: power short-press -> backlight OFF (no_sleep=%u)\n", noSleep ? 1u : 0u);
                 if (tb710fu_backlight_power(false)) {
                     __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
-                    if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                    if (!noSleep && __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
                         sysSleepDeadlineNs = now + 1500000000ull;
                     }
                 }
@@ -2567,6 +2576,7 @@ void keys_loop(void)
         if (sysSleepDeadlineNs != 0u && now >= sysSleepDeadlineNs) {
             sysSleepDeadlineNs = 0u;
             if (tb710fu_backlight_is_off() &&
+                !__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
@@ -2614,8 +2624,10 @@ void keys_loop(void)
                     pwrSwallowed = false;
                     pwrDownNs = now;
                     // macOS debounces Consumer Power for 350 ms. Keep short
-                    // taps visible to loginwindow only when resume is armed.
-                    if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE))
+                    // taps visible to loginwindow only when resume is armed and
+                    // keep-awake (no_sleep) is not active.
+                    if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE))
                         holdUntilNs = now + 420000000ull;
                     TB710FU_LOG("keys: power down (awake)\n");
                 }
@@ -2626,9 +2638,11 @@ void keys_loop(void)
                             (unsigned long long)heldMs, pwrSwallowed ? 1u : 0u,
                             tb710fu_backlight_is_off() ? 1u : 0u);
                 if (!pwrSwallowed && heldMs > 0ull && heldMs < 1500ull && !tb710fu_backlight_is_off()) {
-                    /* Give macOS 600 ms to act on CONSUMER_POWER via Display PM;
-                     * if the backlight is still on after that, extinguish it directly. */
-                    pwrSleepDeadlineNs = now + 600000000ull;
+                    /* When no_sleep is enabled, extinguish backlight immediately without
+                     * forwarding CONSUMER_POWER to loginwindow (keeps Wi-Fi/SSH/CDC online).
+                     * Otherwise give macOS 600 ms to act on CONSUMER_POWER via Display PM. */
+                    const bool noSleep = __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0;
+                    pwrSleepDeadlineNs = now + (noSleep ? 50000000ull : 600000000ull);
                 }
                 pwrSwallowed = false;
                 pwrDownNs = 0u;
@@ -2636,7 +2650,11 @@ void keys_loop(void)
 
             uint8_t hidSample = cur;
             if (now < holdUntilNs && !pwrSwallowed) hidSample |= TB710FU_KEY_SAMPLE_POWER;
-            if (pwrSwallowed) hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
+            if (pwrSwallowed ||
+                (__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0 &&
+                 pwrDownNs != 0u && (now - pwrDownNs) < 1500000000ull)) {
+                hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
+            }
             keys_submit(tb710fu_keys_hid_bits(hidSample));
             prevStable = cur;
         }
@@ -2667,7 +2685,8 @@ void keys_loop(void)
                                     __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
                                 }
                             }
-                            if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                            if (!__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) &&
+                                __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
                                 sysSleepDeadlineNs = now + 1500000000ull;
                             }
                         } else {
@@ -3068,6 +3087,16 @@ extern "C" int tb710fu_double_tap_wake_get(void)
 extern "C" void tb710fu_double_tap_wake_set(int enabled)
 {
     __atomic_store_n(&gDtwEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+extern "C" int tb710fu_no_sleep_get(void)
+{
+    return __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" void tb710fu_no_sleep_set(int enabled)
+{
+    __atomic_store_n(&gNoSleepEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 extern "C" int tb710fu_pen_get(void)
