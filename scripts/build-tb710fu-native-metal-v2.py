@@ -59,6 +59,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0032-deduplicate-indirect-read-stages.patch",
     "patches/native-metal/0033-reclaim-idle-small-buffers.patch",
     "patches/native-metal/0034-share-live-shader-scratch.patch",
+    "patches/native-metal/0035-reclaim-shader-scratch-on-pressure.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

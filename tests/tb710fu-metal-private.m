@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Build with ARC, Foundation, IOKit and Metal for arm64e. Supply an absolute
-// NativeMetal executable path and optionally "baseline" for the older driver.
+// NativeMetal executable path. "baseline" tests the earlier lifetime policy.
+// "pressure" invokes the device-local warning path, without global VM stress.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
@@ -11,6 +12,7 @@
 @interface NSObject (NativePort)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (void)unloadShaderCaches;
+- (void)_trimShaderCachesForPressure:(BOOL)force;
 @end
 
 static id scratch(id<MTLComputePipelineState> ps) {
@@ -18,7 +20,7 @@ static id scratch(id<MTLComputePipelineState> ps) {
     return ivar ? object_getIvar(ps, ivar) : nil;
 }
 
-static int test(id<MTLDevice> dev, BOOL baseline) {
+static int test(id<MTLDevice> dev, BOOL baseline, BOOL pressure) {
     NSError *err = nil;
     // The dynamic read depends on a buffer element. The compiler must keep
     // the whole private array live across the two loops.
@@ -39,16 +41,36 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
     id<MTLBuffer> dst = [dev newBufferWithLength:sizeof(input) options:MTLResourceStorageModeShared];
     if (!fn || !q || !src || !dst || !dst.contents) return 11;
     __weak id weakBO = nil;
+    id state = nil;
+    id<MTLComputePipelineState> plain = nil;
+    id<MTLFunction> copy = nil;
+    if (pressure) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            Ivar iv = class_getInstanceVariable(object_getClass(cb), "_deviceState");
+            if (!iv || !(state = object_getIvar(cb, iv)) ||
+                ![state respondsToSelector:@selector(_trimShaderCachesForPressure:)]) return 18;
+        }
+        NSString *text = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void passthrough(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]])"
+            " { x[i] += 1u; }";
+        id<MTLLibrary> tiny = [dev newLibraryWithSource:text options:nil error:&err];
+        copy = [tiny newFunctionWithName:@"passthrough"];
+        if (!copy || !(plain = [dev newComputePipelineStateWithFunction:copy error:&err]) ||
+            scratch(plain) || [dev newComputePipelineStateWithFunction:copy error:&err] != plain) return 19;
+    }
     for (unsigned n=0; n<3; ++n) {
         @autoreleasepool {
             id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&err];
             if (!ps) { NSLog(@"pipeline %@", err); return 12; }
             if (!scratch(ps)) { fprintf(stderr, "no private spill in compiled kernel\n"); return 13; }
             weakBO = scratch(ps);
-            [(id)dev unloadShaderCaches];
+            if (pressure) [state _trimShaderCachesForPressure:NO];
+            else [(id)dev unloadShaderCaches];
             id<MTLComputePipelineState> twin = [dev newComputePipelineStateWithFunction:fn error:&err];
             if (!twin || twin == ps || scratch(twin) != weakBO) return 14;
-            [(id)dev unloadShaderCaches];
+            if (pressure) [state _trimShaderCachesForPressure:NO];
+            else [(id)dev unloadShaderCaches];
             printf("round=%u shared=1 live=%lu\n", n, (unsigned long)dev.currentAllocatedSize);
             memset(dst.contents, 0, sizeof(input));
             id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -58,6 +80,13 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
             [enc setBuffer:dst offset:0 atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             [enc endEncoding];
+            if (pressure) {
+                // A cached-only spill must be evictable. Leave this third PSO
+                // in the cache until after the encoded work loses its callers.
+                id<MTLComputePipelineState> third = [dev newComputePipelineStateWithFunction:fn error:&err];
+                if (!third || third == twin || third == ps || scratch(third) != weakBO) return 20;
+                if ([dev newComputePipelineStateWithFunction:fn error:&err] != third) return 21;
+            }
             ps = nil;
             twin = nil;
             [cb commit];
@@ -74,7 +103,13 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
                 if (words[i]!=s) { fprintf(stderr, "mismatch at %u, %u != %u\n", i, words[i], s); return 16; }
             }
         }
-        [(id)dev unloadShaderCaches];
+        if (pressure) {
+            @autoreleasepool { if (!weakBO) return 22; }
+            [state _trimShaderCachesForPressure:NO];
+            if ([dev newComputePipelineStateWithFunction:copy error:&err] != plain) return 23;
+        } else {
+            [(id)dev unloadShaderCaches];
+        }
         for (unsigned i=0; i<20; ++i) {
             usleep(50000);
             @autoreleasepool { if (!weakBO) break; }
@@ -85,10 +120,18 @@ static int test(id<MTLDevice> dev, BOOL baseline) {
             if (!baseline && weakBO) return 17;
         }
     }
+    if (pressure) {
+        [state _trimShaderCachesForPressure:YES];
+        id<MTLComputePipelineState> next = [dev newComputePipelineStateWithFunction:copy error:&err];
+        if (!next || next == plain) return 24;
+        puts("pressure warning=retain-light critical=evict-all live-check=pass");
+    }
     return 0;
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc != 2 && (argc != 3 || strcmp(argv[2], "baseline"))) return 64;
+    BOOL pressure = argc == 3 && !strcmp(argv[2], "pressure");
+    BOOL baseline = argc == 3 && !strcmp(argv[2], "baseline");
+    if (argc != 2 && !pressure && !baseline) return 64;
     if (!dlopen(argv[1], RTLD_NOW | RTLD_LOCAL)) { fprintf(stderr, "%s\n", dlerror()); return 1; }
     Class klass = NSClassFromString(@"NativeAdrenoMetalDevice");
     Dl_info image = {};
@@ -98,5 +141,5 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = [[klass alloc] initWithAcceleratorPort:port];
     IOObjectRelease(port);
     if (!dev) return 4;
-    return test(dev, argc == 3);
+    return test(dev, baseline, pressure);
 }}
