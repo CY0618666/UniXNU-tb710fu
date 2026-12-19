@@ -140,6 +140,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Safe sysctl control switches
 - (BOOL)readAlsEnable;
+- (BOOL)readTorch;
+- (BOOL)readDoubleTap;
+- (BOOL)readPen;
+- (BOOL)setTorch:(BOOL)on;
+- (BOOL)setDoubleTap:(BOOL)on;
+- (BOOL)setPen:(BOOL)on;
 - (BOOL)setAlsEnable:(BOOL)enable;
 - (int32_t)readChargeLimit;
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on

@@ -16,6 +16,9 @@
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <dlfcn.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include "TB710FUMotion.h"
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
@@ -40,6 +43,7 @@ static const char *const kTsensNames[49] = {
     NSTimeInterval _requestedInterval;
     BOOL _requestedIncludeSubsys;
     BOOL _pausedForSleep;
+    IOPMAssertionID _awake;
 
     NSMutableArray<OPDTelemetryHistoryPoint *> *_history;
     OPDCoreTelemetrySample *_latestSample;
@@ -83,6 +87,7 @@ static const char *const kTsensNames[49] = {
 }
 
 - (void)dealloc {
+    if (_awake) IOPMAssertionRelease(_awake);
     [_timer invalidate];
     _timer = nil;
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
@@ -364,16 +369,14 @@ static const char *const kTsensNames[49] = {
             if (sysctlbyname("kern.tb710fu_brightness", &bl, &blSz, NULL, 0) == 0) {
                 s.blPct = (bl > 100) ? (uint32_t)((bl * 100) / 4095) : (uint32_t)(bl < 0 ? 0 : bl);
             }
-            int32_t alsEn = 0; size_t aeSz = sizeof(alsEn);
-            if (sysctlbyname("kern.tb710fu_auto_brightness", &alsEn, &aeSz, NULL, 0) == 0) s.alsAutoOn = (alsEn != 0);
+            s.alsAutoOn = [self readAlsEnable];
             int32_t mlux = -1; size_t lxSz = sizeof(mlux);
             if (sysctlbyname("kern.tb710fu_als_lux", &mlux, &lxSz, NULL, 0) == 0 && mlux >= 0) {
                 s.alsLux = mlux / 1000;
             } else {
                 s.alsLux = -1;
             }
-            int32_t orient = -1; size_t orSz = sizeof(orient);
-            if (sysctlbyname("kern.tb710fu_orientation", &orient, &orSz, NULL, 0) == 0) s.imuOrient = orient; else s.imuOrient = -1;
+            s.imuOrient = tbReadQuarterTurn();
             char accBuf[64] = {0}; size_t accSz = sizeof(accBuf) - 1;
             if (sysctlbyname("kern.tb710fu_accel", accBuf, &accSz, NULL, 0) == 0) {
                 int ax = 0, ay = 0, az = 0;
@@ -540,15 +543,28 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     return sysctlbyname(name, NULL, NULL, &v, sizeof(v)) == 0;
 }
 
+static void *displayServices() {
+    static void *handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+    return handle;
+}
+
 - (BOOL)readAlsEnable {
-    int32_t v = readSysctlInt("kern.opd2515.als_enable", -1);
-    if (v >= 0) return v != 0;
-    return readSysctlInt("kern.tb710fu_auto_brightness", 0) != 0;
+    if (!displayServices()) return NO;
+    auto get = (int (*)(uint32_t, bool *))dlsym(displayServices(), "DisplayServicesAmbientLightCompensationEnabled");
+    bool value = false;
+    return get && get(1, &value) == 0 && value;
 }
 - (BOOL)setAlsEnable:(BOOL)enable {
-    if (writeSysctlInt("kern.opd2515.als_enable", enable ? 1 : 0)) return YES;
-    return writeSysctlInt("kern.tb710fu_auto_brightness", enable ? 1 : 0);
+    if (!displayServices()) return NO;
+    auto set = (int (*)(uint32_t, bool))dlsym(displayServices(), "DisplayServicesEnableAmbientLightCompensation");
+    return set && set(1, enable) == 0;
 }
+- (BOOL)readTorch { return readSysctlInt("kern.tb710fu_torch", 0) > 0; }
+- (BOOL)readDoubleTap { return readSysctlInt("kern.tb710fu_double_tap_wake", 0) == 1; }
+- (BOOL)readPen { return readSysctlInt("kern.tb710fu_pen", 0) == 1; }
+- (BOOL)setTorch:(BOOL)on { return writeSysctlInt("kern.tb710fu_torch", on ? 80 : 0); }
+- (BOOL)setDoubleTap:(BOOL)on { return writeSysctlInt("kern.tb710fu_double_tap_wake", on); }
+- (BOOL)setPen:(BOOL)on { return writeSysctlInt("kern.tb710fu_pen", on); }
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable {
@@ -558,8 +574,20 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     return readSysctlInt("kern.tb710fu_no_sleep", 0) == 0;
 }
 - (BOOL)setHallEnable:(BOOL)enable {
-    if (writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0)) return YES;
-    return writeSysctlInt("kern.tb710fu_no_sleep", enable ? 0 : 1);
+    if (geteuid() < 500) return NO;
+    IOPMAssertionID acquired = kIOPMNullAssertionID;
+    if (!enable && !_awake &&
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep,
+            kIOPMAssertionLevelOn, CFSTR("TB710FU Battery Keep Awake"), &acquired) != kIOReturnSuccess)
+        return NO;
+    if (!writeSysctlInt("kern.tb710fu_no_sleep", enable ? 0 : 1)) {
+        if (acquired) IOPMAssertionRelease(acquired);
+        return NO;
+    }
+    if (acquired) _awake = acquired;
+    if (enable && _awake && IOPMAssertionRelease(_awake) == kIOReturnSuccess)
+        _awake = kIOPMNullAssertionID;
+    return YES;
 }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }

@@ -36,7 +36,9 @@ final class OPDTelemetryStore: ObservableObject {
         didSet { reloadHistory() }
     }
 
-    // Safe kernel switch states mirrored from hw.opd2515.*
+    @Published var torch = false
+    @Published var doubleTap = false
+    @Published var pen = false
     @Published var alsEnable: Bool = false
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
@@ -71,7 +73,7 @@ final class OPDTelemetryStore: ObservableObject {
                 self.subsystems = subs
                 self.reloadHistory()
                 if s.kernelAvailable {
-                    let changed = (self.alsEnable != s.alsAutoOn) ||
+                    let changed = self.refreshAccessories() || (self.alsEnable != s.alsAutoOn) ||
                                   (self.chargeLimitOn != s.chgLimitOn) ||
                                   (s.chgLimitPct > 0 && self.chargeLimitPct != Int(s.chgLimitPct)) ||
                                   (self.hallEnable != s.hallEnable)
@@ -93,7 +95,39 @@ final class OPDTelemetryStore: ObservableObject {
         refreshSwitchesFromKernel()
     }
 
+    @discardableResult
+    private func refreshAccessories() -> Bool {
+        let values = (bridge.readTorch(), bridge.readDoubleTap(), bridge.readPen())
+        guard values != (torch, doubleTap, pen) else { return false }
+        (torch, doubleTap, pen) = values
+        return true
+    }
+
+    func restoreBoardSettings() {
+        let prefs = UserDefaults.standard
+        let awake = prefs.object(forKey: "TBKeepAwake") as? Bool ?? !bridge.readHallEnable()
+        setHallEnable(!awake)
+        for action in ["pen", "doubleTap"] {
+            if let on = prefs.object(forKey: "TB." + action) as? Bool { setAccessory(action, on) }
+        }
+        refreshSwitchesFromKernel()
+    }
+
+    func setAccessory(_ action: String, _ on: Bool) {
+        let ok: Bool
+        switch action {
+        case "pen": ok = bridge.setPen(on)
+        case "doubleTap": ok = bridge.setDoubleTap(on)
+        case "torch": ok = bridge.setTorch(on)
+        default: return
+        }
+        if ok && action != "torch" { UserDefaults.standard.set(on, forKey: "TB." + action) }
+        refreshAccessories()
+        onControlSwitchesChanged?()
+    }
+
     func refreshSwitchesFromKernel() {
+        refreshAccessories()
         alsEnable = bridge.readAlsEnable()
         let cl = Int(bridge.readChargeLimit())
         if cl >= 60 && cl <= 95 {
@@ -107,7 +141,7 @@ final class OPDTelemetryStore: ObservableObject {
 
     func setAlsEnable(_ on: Bool) {
         if bridge.setAlsEnable(on) {
-            alsEnable = on
+            alsEnable = bridge.readAlsEnable()
             onControlSwitchesChanged?()
         }
     }
@@ -124,7 +158,8 @@ final class OPDTelemetryStore: ObservableObject {
 
     func setHallEnable(_ on: Bool) {
         if bridge.setHallEnable(on) {
-            hallEnable = on
+            hallEnable = bridge.readHallEnable()
+            UserDefaults.standard.set(!hallEnable, forKey: "TBKeepAwake")
             onControlSwitchesChanged?()
         }
     }
@@ -163,6 +198,7 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func setPopoverVisible(_ visible: Bool) {
+        if visible { refreshSwitchesFromKernel(); onControlSwitchesChanged?() }
         popoverVisible = visible
         reconcilePolling()
     }
@@ -335,8 +371,7 @@ struct OPDPopoverView: View {
                 frameAndWifiCard
                 // 4. SMMU 7-LED Strip + Entry Capsules
                 healthAndEntryRow
-                // 5. Dual-OS Reboot Row (Confirmation-guarded)
-                rebootRow
+                boardControls
             }
         }
         .padding(8)
@@ -572,43 +607,29 @@ struct OPDPopoverView: View {
         }
     }
 
-    private var rebootRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                onDismiss()
-                store.confirmAndReboot(toGbl: false)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("重启到 Android")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.26), radius: 2, y: 0.5)
-                .frame(maxWidth: .infinity, minHeight: 27)
+    private func tile(_ label: String, _ icon: String, _ on: Bool, action: @escaping (Bool) -> Void) -> some View {
+        Button { action(!on) } label: {
+            Label(label, systemImage: icon)
+                .font(.system(size: 11, weight: .medium))
+                .frame(maxWidth: .infinity, minHeight: 34)
                 .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.clear.tint(on ? .blue.opacity(0.68) : kCCGlassTint).interactive(), in: .capsule)
+        .accessibilityValue(on ? "已开启" : "已关闭")
+    }
 
-            Button {
-                onDismiss()
-                store.confirmAndReboot(toGbl: true)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("GBL Fastboot")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(.white.opacity(0.92))
-                .shadow(color: .black.opacity(0.26), radius: 2, y: 0.5)
-                .frame(maxWidth: .infinity, minHeight: 27)
-                .contentShape(Capsule())
+    private var boardControls: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+            tile("自动亮度", "sun.max", telemetry.alsEnable, action: telemetry.setAlsEnable)
+            tile("自动旋转", "rotate.right", store.autoRotateEnable && !store.rotationLocked) { enabled in
+                if enabled { store.bridge.setRotationLockedValue(false) }
+                store.bridge.setAutoRotateEnableValue(enabled)
             }
-            .buttonStyle(.plain)
-            .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+            tile("手电筒", "flashlight.on.fill", telemetry.torch) { telemetry.setAccessory("torch", $0) }
+            tile("双击亮屏", "hand.tap", telemetry.doubleTap) { telemetry.setAccessory("doubleTap", $0) }
+            tile("手写笔", "pencil.tip", telemetry.pen) { telemetry.setAccessory("pen", $0) }
+            tile("防休眠", "moon.zzz", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
         }
     }
 

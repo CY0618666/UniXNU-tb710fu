@@ -136,7 +136,7 @@ cat > "$APPEX/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>OPPO Pad 控制项</string>
+    <string>TB710FU 控制项</string>
     <key>CFBundleExecutable</key>
     <string>OPDTouchControlWidget</string>
     <key>CFBundleIdentifier</key>
@@ -183,8 +183,9 @@ if [ -x "$AIMP" ]; then
     --swift-const-vals-list "$OUT_DIR/constvals.list" \
     --binary-file "$APPEX/Contents/MacOS/OPDTouchControlWidget" \
     --force \
-    --no-app-shortcuts-localization 2>&1 || true
+    --no-app-shortcuts-localization
 fi
+test -s "$APPEX/Contents/Resources/Metadata.appintents/extract.actionsdata"
 
 cat > "$OUT_DIR/widget.entitlements" <<'ENT'
 <?xml version="1.0" encoding="UTF-8"?>

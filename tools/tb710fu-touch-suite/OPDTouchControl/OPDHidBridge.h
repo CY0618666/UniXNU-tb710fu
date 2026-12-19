@@ -119,6 +119,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString *)obj;
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
                                         alsEnable:(BOOL)als
+                                            torch:(BOOL)torch
+                                        doubleTap:(BOOL)doubleTap
+                                              pen:(BOOL)pen
+                                        keepAwake:(BOOL)awake
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct;
 

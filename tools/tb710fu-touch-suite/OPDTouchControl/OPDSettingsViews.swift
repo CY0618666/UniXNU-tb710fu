@@ -238,8 +238,8 @@ struct OPDDisplaySensorsSettingsView: View {
                     get: { store.displayRotationDeg },
                     set: { store.bridge.setDisplayRotationDeg($0, fromUser: true) }
                 )) {
-                    Text("0° 竖屏").tag(Int32(0))
-                    Text("90° 横屏").tag(Int32(90))
+                    Text("0° 横屏").tag(Int32(0))
+                    Text("90° 竖屏").tag(Int32(90))
                     Text("180° 倒置").tag(Int32(180))
                     Text("270° 反向").tag(Int32(270))
                 }
@@ -330,31 +330,11 @@ struct OPDPowerSystemSettingsView: View {
 
     var body: some View {
         Form {
-            Section("电池健康与限充") {
-                Toggle("启用充电上限滞回保护", isOn: Binding(
-                    get: { telemetry.chargeLimitOn },
-                    set: { telemetry.setChargeLimit(enabled: $0) }
-                ))
-                HStack {
-                    Text("充电上限阈值")
-                    Slider(
-                        value: Binding(
-                            get: { Double(telemetry.chargeLimitPct) },
-                            set: { telemetry.chargeLimitPct = Int($0.rounded()) }
-                        ),
-                        in: 60...95,
-                        step: 5
-                    ) { editing in
-                        if !editing && telemetry.chargeLimitOn {
-                            telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
-                        }
-                    }
-                    .disabled(!telemetry.chargeLimitOn)
-                    Text("\(telemetry.chargeLimitPct)%")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 40, alignment: .trailing)
-                }
+            Section("设备控制") {
+                Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
+                Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))
+                Toggle("手写笔", isOn: Binding(get: { telemetry.pen }, set: { telemetry.setAccessory("pen", $0) }))
+                Toggle("电池防休眠", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
             }
 
             Section("菜单栏状态指示") {
@@ -385,23 +365,6 @@ struct OPDPowerSystemSettingsView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("双系统重启") {
-                HStack(spacing: 12) {
-                    Button {
-                        store.confirmAndReboot(toGbl: false)
-                    } label: {
-                        Label("重启到 Android", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    Button {
-                        store.confirmAndReboot(toGbl: true)
-                    } label: {
-                        Label("GBL Fastboot", systemImage: "bolt.horizontal.circle")
-                    }
-                }
-                Text("均会弹出二次确认窗口并先执行 Darwin.sync()。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .onAppear {

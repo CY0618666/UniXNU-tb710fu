@@ -325,10 +325,10 @@ final class OPDGlassHUDController {
     func showOrientation(deg: Int32, locked: Bool, lockToggleOnly: Bool) {
         let label: String
         switch deg {
-        case 90:  label = "横屏（90°）"
-        case 180: label = "倒置竖屏（180°）"
-        case 270: label = "反向横屏（270°）"
-        default:  label = "竖屏（0°）"
+        case 90:  label = "竖屏（90°）"
+        case 180: label = "倒置横屏（180°）"
+        case 270: label = "反向竖屏（270°）"
+        default:  label = "横屏（0°）"
         }
         let c: OPDHUDContent
         if lockToggleOnly {
@@ -631,6 +631,19 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // Import only the old per-user choices, never transient torch requests.
+        let prefs = UserDefaults.standard
+        if !prefs.bool(forKey: "TBControlsMigrated") {
+            let legacy = "/Users/Shared/tb710fu_controls/"
+            for (file, key) in [("autorotate", "AutoRotateEnable"), ("nosleep", "TBKeepAwake"),
+                                ("dtw", "TB.doubleTap"), ("pen", "TB.pen")] {
+                if let raw = try? String(contentsOfFile: legacy + file, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines), raw == "0" || raw == "1" {
+                    prefs.set(raw == "1", forKey: key)
+                }
+            }
+            prefs.set(true, forKey: "TBControlsMigrated")
+        }
         OPDUnlockDaemonClient.primeCacheAsync()
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
@@ -728,8 +741,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 }
             case "als_enable":
                 self.telemetry.setAlsEnable(value == "1")
-            case "charge_limit":
-                self.telemetry.setChargeLimit(enabled: value == "1")
+            case "torch", "doubleTap", "pen":
+                self.telemetry.setAccessory(action, value == "1")
+            case "keepAwake":
+                self.telemetry.setHallEnable(value != "1")
             default:
                 break
             }
@@ -801,6 +816,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        telemetry.restoreBoardSettings()
         store.start()
         adapter.start()
         kbd.start()
@@ -872,6 +888,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.bridge.syncControlWidgetState(
             withKeyboardVisible: kbdController?.isVisible ?? false,
             alsEnable: telemetry.alsEnable,
+            torch: telemetry.torch,
+            doubleTap: telemetry.doubleTap,
+            pen: telemetry.pen,
+            keepAwake: !telemetry.hallEnable,
             chargeLimitOn: telemetry.chargeLimitOn,
             chargeLimitPct: Int32(telemetry.chargeLimitPct)
         )
@@ -949,7 +969,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             btn.imagePosition = .imageOnly
             btn.title = ""
         }
-        btn.toolTip = "OPPO Pad 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）"
+        btn.toolTip = "TB710FU 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）"
     }
 
     @objc private func onStatusBarClicked(_ sender: Any?) {

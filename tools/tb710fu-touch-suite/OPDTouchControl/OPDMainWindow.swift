@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Phase M4.1: Standalone macOS 27 Liquid Glass "OPPO Pad 控制中心" Window
+// Phase M4.1: Standalone macOS 27 Liquid Glass "TB710FU 控制中心" Window
 // Uses NavigationSplitView with native floating Liquid Glass sidebar,
 // adaptive Light/Dark appearance, toolbar history window picker & report export.
 
@@ -169,7 +169,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "OPPO Pad 控制中心"
+        win.title = "TB710FU 控制中心"
         win.titlebarAppearsTransparent = true
         win.toolbarStyle = .unified
         win.isReleasedWhenClosed = false

@@ -20,7 +20,7 @@ public func opdNormalizeRotationDeg(_ deg: Int) -> Int {
 }
 
 public func opdIsLandscapeRotation(_ deg: Int) -> Bool {
-    opdNormalizeRotationDeg(deg) % 180 != 0
+    opdNormalizeRotationDeg(deg) % 180 == 0
 }
 
 /// Converts a Quartz global top-left-origin rect to AppKit global bottom-left-origin coordinates.

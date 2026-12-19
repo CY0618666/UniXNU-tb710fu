@@ -41,7 +41,7 @@ struct OPDHardwareMonitorView: View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle.fill")
                 .foregroundStyle(.orange)
-            Text("当前未检测到 kern.opd2515.telemetry 内核节点（仅展示用户态 CPU 与网卡指标）。")
+            Text("当前无法读取设备遥测，仅展示用户态 CPU 与网卡指标。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -301,7 +301,7 @@ struct OPDHardwareMonitorView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if s.kernelAvailable {
+                    if s.kernelAvailable && telemetry.bridge.readFbPerfMode() >= 0 {
                         Button {
                             telemetry.setFbPerfDeep(!telemetry.fbPerfDeep)
                         } label: {
@@ -344,7 +344,7 @@ struct OPDHardwareMonitorView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.primary.opacity(0.04))
-                        Text("帧步调采样未开启（需要内核 kern.opd2515.fb_perf 或串口 fb perf reset）")
+                        Text("当前内核未提供逐帧采样")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

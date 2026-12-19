@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native macOS 27 Control Center Widgets (6 ControlWidget tiles + AppIntents)
+// Native macOS 27 Control Center Widgets (9 ControlWidget tiles + AppIntents)
 // Allows adding frequently used OPD2515 hardware toggles directly into Control Center & Menu Bar.
 
 import AppIntents
@@ -18,8 +18,7 @@ private struct OPDControlStateSnapshot: Codable {
     var rotationDeg: Int = 0
     var autoRotate: Bool = true
     var alsEnable: Bool = false
-    var chargeLimitOn: Bool = false
-    var chargeLimitPct: Int = 80
+    var torch, doubleTap, pen, keepAwake: Bool?
 }
 
 private func readControlState() -> OPDControlStateSnapshot {
@@ -40,19 +39,8 @@ private func readControlState() -> OPDControlStateSnapshot {
     return fallback
 }
 
-private func writeControlStateAndPost(
-    mutate: (inout OPDControlStateSnapshot) -> Void,
-    action: String,
-    value: String
-) {
-    var st = readControlState()
-    mutate(&st)
-    if let data = try? JSONEncoder().encode(st) {
-        try? data.write(to: URL(fileURLWithPath: kControlStateFile), options: .atomic)
-    }
-    if action == "touch_mode" {
-        try? value.write(toFile: kLegacyModeFile, atomically: true, encoding: .utf8)
-    }
+// Only the host publishes state, after reading back the hardware.
+private func postAction(action: String, value: String) {
     // Use `object` string because sandboxed extensions reliably deliver object across DNC.
     DistributedNotificationCenter.default().postNotificationName(
         kNotifControlAction,
@@ -67,14 +55,14 @@ private func writeControlStateAndPost(
 @available(macOS 26.0, *)
 struct ToggleOPDTrackpadIntent: SetValueIntent {
     static var title: LocalizedStringResource = "切换触控模式"
-    static var description = IntentDescription("在 OPPO Pad Mini 上切换原生直触模式与虚拟触控板模式。")
+    static var description = IntentDescription("在 TB710FU 上切换原生直触模式与虚拟触控板模式。")
 
     @Parameter(title: "虚拟触控板")
     var value: Bool
 
     func perform() async throws -> some IntentResult {
         let mode = value ? "trackpad" : "touch"
-        writeControlStateAndPost(mutate: { $0.touchMode = mode }, action: "touch_mode", value: mode)
+        postAction(action: "touch_mode", value: mode)
         return .result()
     }
 }
@@ -110,14 +98,14 @@ struct OPDTouchModeControlWidget: ControlWidget {
 @available(macOS 26.0, *)
 struct ToggleOPDKeyboardIntent: SetValueIntent {
     static var title: LocalizedStringResource = "呼出或收起虚拟键盘"
-    static var description = IntentDescription("切换 OPPO Pad Mini 屏幕虚拟键盘的显示状态。")
+    static var description = IntentDescription("切换 TB710FU 屏幕虚拟键盘的显示状态。")
 
     @Parameter(title: "虚拟键盘")
     var value: Bool
 
     func perform() async throws -> some IntentResult {
         let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.keyboardVisible = value }, action: "keyboard", value: v)
+        postAction(action: "keyboard", value: v)
         return .result()
     }
 }
@@ -151,14 +139,14 @@ struct OPDKeyboardControlWidget: ControlWidget {
 @available(macOS 26.0, *)
 struct ToggleOPDRotationLockIntent: SetValueIntent {
     static var title: LocalizedStringResource = "切换方向锁定"
-    static var description = IntentDescription("锁定或解锁 OPPO Pad Mini 当前屏幕旋转方向。")
+    static var description = IntentDescription("锁定或解锁 TB710FU 当前屏幕旋转方向。")
 
     @Parameter(title: "方向锁定")
     var value: Bool
 
     func perform() async throws -> some IntentResult {
         let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.rotationLocked = value }, action: "rotation_lock", value: v)
+        postAction(action: "rotation_lock", value: v)
         return .result()
     }
 }
@@ -208,7 +196,7 @@ struct ToggleOPDAutoRotateIntent: SetValueIntent {
 
     func perform() async throws -> some IntentResult {
         let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.autoRotate = value }, action: "auto_rotate", value: v)
+        postAction(action: "auto_rotate", value: v)
         return .result()
     }
 }
@@ -242,14 +230,14 @@ struct OPDAutoRotateControlWidget: ControlWidget {
 @available(macOS 26.0, *)
 struct ToggleOPDAutoBrightnessIntent: SetValueIntent {
     static var title: LocalizedStringResource = "切换自动亮度"
-    static var description = IntentDescription("开启或关闭屏下 tcs3720 环境光自动亮度调节。")
+    static var description = IntentDescription("开启或关闭屏下 STK6B9X 环境光自动亮度调节。")
 
     @Parameter(title: "自动亮度")
     var value: Bool
 
     func perform() async throws -> some IntentResult {
         let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.alsEnable = value }, action: "als_enable", value: v)
+        postAction(action: "als_enable", value: v)
         return .result()
     }
 }
@@ -278,53 +266,111 @@ struct OPDAutoBrightnessControlWidget: ControlWidget {
     }
 }
 
-// MARK: - 6. 80% Charge Limit
-
 @available(macOS 26.0, *)
-struct ToggleOPDChargeLimitIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "切换 80% 护电池"
-    static var description = IntentDescription("开启或关闭 SOCCP 充电上限滞回保护。")
-
-    @Parameter(title: "护电池限充")
-    var value: Bool
-
+struct TorchIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "手电筒"
+    @Parameter(title: "手电筒") var value: Bool
     func perform() async throws -> some IntentResult {
-        let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.chargeLimitOn = value }, action: "charge_limit", value: v)
+        postAction(action: "torch", value: value ? "1" : "0")
         return .result()
     }
 }
 
 @available(macOS 26.0, *)
-struct OPDChargeLimitState: Equatable {
-    let enabled: Bool
-    let pct: Int
-}
+struct TorchControl: ControlWidget {
+    struct Provider: ControlValueProvider {
+        var previewValue: Bool { false }
+        func currentValue() async throws -> Bool { readControlState().torch ?? false }
+    }
 
-@available(macOS 26.0, *)
-struct OPDChargeLimitProvider: ControlValueProvider {
-    var previewValue: OPDChargeLimitState { OPDChargeLimitState(enabled: false, pct: 80) }
-    func currentValue() async throws -> OPDChargeLimitState {
-        let st = readControlState()
-        return OPDChargeLimitState(enabled: st.chargeLimitOn, pct: st.chargeLimitPct)
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "org.unixnu.OPDTouchControl.Torch", provider: Provider()) { enabled in
+            ControlWidgetToggle("手电筒", isOn: enabled, action: TorchIntent()) { _ in
+                Label("手电筒", systemImage: "flashlight.on.fill")
+            }
+        }
+        .displayName("手电筒")
     }
 }
 
 @available(macOS 26.0, *)
-struct OPDChargeLimitControlWidget: ControlWidget {
-    static let kind: String = "org.unixnu.OPDTouchControl.ChargeLimitToggle"
+struct DoubleTapIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "双击亮屏"
+    @Parameter(title: "双击亮屏") var value: Bool
+    func perform() async throws -> some IntentResult {
+        postAction(action: "doubleTap", value: value ? "1" : "0")
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct DoubleTapControl: ControlWidget {
+    struct Provider: ControlValueProvider {
+        var previewValue: Bool { false }
+        func currentValue() async throws -> Bool { readControlState().doubleTap ?? false }
+    }
 
     var body: some ControlWidgetConfiguration {
-        StaticControlConfiguration(kind: Self.kind, provider: OPDChargeLimitProvider()) { state in
-            ControlWidgetToggle("护电池", isOn: state.enabled, action: ToggleOPDChargeLimitIntent()) { isOn in
-                Label(
-                    isOn ? "限充 \(state.pct)%" : "80% 护电池",
-                    systemImage: isOn ? "battery.75percent" : "battery.100percent.bolt"
-                )
+        StaticControlConfiguration(kind: "org.unixnu.OPDTouchControl.DoubleTap", provider: Provider()) { enabled in
+            ControlWidgetToggle("双击亮屏", isOn: enabled, action: DoubleTapIntent()) { _ in
+                Label("双击亮屏", systemImage: "hand.tap")
             }
         }
-        .displayName("OPD 80% 护电池")
-        .description("开启或关闭电池充电上限滞回保护")
+        .displayName("双击亮屏")
+    }
+}
+
+@available(macOS 26.0, *)
+struct PenIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "手写笔"
+    @Parameter(title: "手写笔") var value: Bool
+    func perform() async throws -> some IntentResult {
+        postAction(action: "pen", value: value ? "1" : "0")
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct PenControl: ControlWidget {
+    struct Provider: ControlValueProvider {
+        var previewValue: Bool { false }
+        func currentValue() async throws -> Bool { readControlState().pen ?? false }
+    }
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "org.unixnu.OPDTouchControl.Pen", provider: Provider()) { enabled in
+            ControlWidgetToggle("手写笔", isOn: enabled, action: PenIntent()) { _ in
+                Label("手写笔", systemImage: "pencil.tip")
+            }
+        }
+        .displayName("手写笔")
+    }
+}
+
+@available(macOS 26.0, *)
+struct KeepAwakeIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "电池防休眠"
+    @Parameter(title: "电池防休眠") var value: Bool
+    func perform() async throws -> some IntentResult {
+        postAction(action: "keepAwake", value: value ? "1" : "0")
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct KeepAwakeControl: ControlWidget {
+    struct Provider: ControlValueProvider {
+        var previewValue: Bool { false }
+        func currentValue() async throws -> Bool { readControlState().keepAwake ?? false }
+    }
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "org.unixnu.OPDTouchControl.KeepAwake", provider: Provider()) { enabled in
+            ControlWidgetToggle("电池防休眠", isOn: enabled, action: KeepAwakeIntent()) { _ in
+                Label("电池防休眠", systemImage: "moon.zzz")
+            }
+        }
+        .displayName("电池防休眠")
     }
 }
 
@@ -339,6 +385,9 @@ struct OPDTouchControlWidgetBundle: WidgetBundle {
         OPDRotationLockControlWidget()
         OPDAutoRotateControlWidget()
         OPDAutoBrightnessControlWidget()
-        OPDChargeLimitControlWidget()
+        TorchControl()
+        DoubleTapControl()
+        PenControl()
+        KeepAwakeControl()
     }
 }
