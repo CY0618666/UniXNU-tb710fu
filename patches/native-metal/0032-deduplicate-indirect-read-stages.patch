@@ -56,7 +56,7 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                      }
                                      _ => {}
                                  }
-@@ -12264,6 +12268,56 @@
+@@ -12264,6 +12268,59 @@
      }
 
      #[test]
@@ -91,9 +91,12 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +            let mut checked = 0;
 +            let mut pending = false;
 +            for c in &batch.commands {
++                // Reusing the same target coalesces its COLOR_OUTPUT write
++                // barrier into the second pass. Check both exact masks.
++                let color = if checked == 0 { 0 } else { stage_mask::COLOR_OUTPUT };
 +                if c.opcode == CommandOpcode::Barrier as u16 && c.pass_id == 0
-+                    && c.inline_args[0] as u32 & stage_mask::BLIT != 0
-+                    && c.inline_args[1] as u32 == dst
++                    && c.inline_args[0] == u64::from(stage_mask::BLIT | color)
++                    && c.inline_args[1] == u64::from(dst | color)
 +                {
 +                    assert_ne!(c.flags & command_flags::REQUIRES_CACHE_FLUSH, 0);
 +                    assert_ne!(c.flags & command_flags::REQUIRES_CACHE_INVALIDATE, 0);
