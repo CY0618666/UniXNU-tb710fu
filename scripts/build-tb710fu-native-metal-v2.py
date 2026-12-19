@@ -55,6 +55,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0027-a750-indexed-indirect-runs.patch",
     "patches/native-metal/0028-account-for-inline-fb-loads.patch",
     "patches/native-metal/0029-iosurface-empty-geom-recovery.patch",
+    "patches/native-metal/0030-a750-size-vsc-for-active-binning-mode.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

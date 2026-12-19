@@ -14,6 +14,21 @@
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface;
 @end
 
+#include <mach/mach.h>
+#include <unistd.h>
+
+// Optional samples around a real GPU submission. currentAllocatedSize counts
+// Metal resources. Wired pages also include private backend scratch and OS noise.
+static void memorySample(id<MTLDevice> dev, int second) {
+    vm_statistics64_data_t v = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    host_t host = mach_host_self();
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "host_statistics64: %d\n", kr); exit(12); }
+    printf("memory second=%d metal=%llu wired=%llu\n", second,
+           (unsigned long long)dev.currentAllocatedSize, (unsigned long long)v.wire_count * vm_page_size);
+}
 static uint64_t ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
 enum { W = 3200, H = 2000, Side = 80, Cols = W/Side, Rows = H/Side, N = Cols*Rows };
 static id<MTLBuffer> stream(id<MTLDevice> dev, BOOL color) {
@@ -104,6 +119,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.storeAction = MTLStoreActionStore;
     rp.depthAttachment.clearDepth = 1.0;
+    BOOL sample = getenv("TB710FU_GRID_MEMORY") != NULL;
+    if (sample) memorySample(dev, -1);
     for (int f=0;f<frames;++f) { @autoreleasepool {
         uint64_t t0 = ns();
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -148,5 +165,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("mismatch=%u/%u\n",errors,W*H);
         if (errors) return 11;
     }}
+    if (sample) {
+        for (int i=0; i<=8; ++i) {
+            if (i) sleep(1);
+            memorySample(dev, i);
+        }
+    }
     return 0;
 }}
