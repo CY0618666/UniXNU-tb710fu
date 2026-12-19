@@ -357,7 +357,7 @@ tb710fu_watchdog_start(void)
 
 	/* watchdogd looks up an IOService with IOPMUPrimary=true right after
 	 * opening IOWatchdog, and aborts via os_assert if none exists. */
-	service->setProperty("IOPMUPrimary", kOSBooleanTrue);
+	service->setProperty("IOPMUPrimary", 1ULL, 32);
 	service->registerService();
 	resources->release();
 	printf("TB710FU Watchdog: IOWatchdog published, watchdogd can connect\n");
