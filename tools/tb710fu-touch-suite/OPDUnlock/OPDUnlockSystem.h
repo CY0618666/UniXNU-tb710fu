@@ -408,11 +408,66 @@ inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
     }
 }
 
+inline bool ensureAuthDbBackup(std::string &errMsg) {
+    @autoreleasepool {
+        if (!ensureBaseDir()) {
+            errMsg = "Failed to create OPDUnlock base directory";
+            return false;
+        }
+        struct stat st = {};
+        if (stat(kBackupDir, &st) != 0) {
+            if (mkdir(kBackupDir, 0700) != 0) {
+                errMsg = "Failed to create AuthorizationDB backup directory";
+                return false;
+            }
+        }
+        chmod(kBackupDir, 0700);
+        chown(kBackupDir, 0, 0);
+
+        NSString *bakConsole = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:bakConsole]) {
+            std::string xml;
+            if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.console"], nil, &xml) || xml.empty()) {
+                errMsg = "Failed to read current system.login.console for backup";
+                return false;
+            }
+            NSData *data = [NSData dataWithBytes:xml.data() length:xml.size()];
+            NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+            NSArray *mechs = [plist isKindOfClass:[NSDictionary class]] ? plist[@"mechanisms"] : nil;
+            if (![mechs isKindOfClass:[NSArray class]] || ![mechs containsObject:@"loginwindow:login"] || [mechs containsObject:@(kPluginMechanism)]) {
+                errMsg = "Current system.login.console is not a clean stock policy; refusing to overwrite backup";
+                return false;
+            }
+            if (!writeTextFileAtomic([bakConsole UTF8String], xml, 0600)) {
+                errMsg = "Failed to save backup system.login.console.plist";
+                return false;
+            }
+        }
+
+        NSString *bakSS = [NSString stringWithFormat:@"%s/system.login.screensaver.plist", kBackupDir];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:bakSS]) {
+            std::string xml;
+            if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.screensaver"], nil, &xml) || xml.empty()) {
+                errMsg = "Failed to read current system.login.screensaver for backup";
+                return false;
+            }
+            if (!writeTextFileAtomic([bakSS UTF8String], xml, 0600)) {
+                errMsg = "Failed to save backup system.login.screensaver.plist";
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
-        // Safety check: refuse to enable if plugin bundle or backup is missing or no vault slot is enabled
+        // Safety check: refuse to enable if plugin bundle or vault slot is missing
         if (access(kPluginBundle, R_OK) != 0) {
             errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
+            return false;
+        }
+        if (!ensureAuthDbBackup(errMsg)) {
             return false;
         }
         NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
@@ -488,7 +543,9 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
             return false;
         }
         if (reenableAutoLogin) {
-            setAutoLogin(true, "macos");
+            opd_unlock::VaultEnvelope env;
+            std::string autoUser = (loadVault(env) && !env.username.empty()) ? env.username : "tb710fu";
+            setAutoLogin(true, autoUser);
         }
         return !isAuthDbEnabled();
     }
