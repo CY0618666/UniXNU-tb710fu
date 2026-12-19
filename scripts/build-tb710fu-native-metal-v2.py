@@ -50,6 +50,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0022-air-cache-store.patch",
     "patches/native-metal/0023-native-metal-main-tb710fu.patch",
     "patches/native-metal/0024-raw-integer-vfd-conversion.patch",
+    "patches/native-metal/0025-cpu-profile-scope.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
