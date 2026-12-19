@@ -22,7 +22,8 @@ check_id "$source_app/$widget" org.unixnu.OPDTouchControl.Widget
 codesign --verify --deep --strict "$source_app"
 [[ ! -e "$app" ]] || check_id "$app" org.unixnu.OPDTouchControl
 [[ ! -e "$legacy" ]] || check_id "$legacy" com.tb710fu.controls
-[[ -w /Applications ]]
+[[ -w /Applications && ! -L "$app" && ! -L "$legacy" ]]
+[[ ! -e "/Library/LaunchAgents/$label.plist" ]] || { echo "System agent already owns $label" >&2; exit 1; }
 mkdir -p "$agents" "$HOME/Library/Application Support/OPDTouchControl"
 backup="$(mktemp -d "$HOME/Library/Application Support/OPDTouchControl/previous.XXXXXXXX")"
 echo "Backup $backup"
@@ -30,12 +31,19 @@ ditto "$source_app" "$backup/staged.app"
 codesign --verify --deep --strict "$backup/staged.app"
 plutil -lint "$here/$label.plist"
 if [[ -f "$agents/$label.plist" ]]; then cp -p "$agents/$label.plist" "$backup/$label.plist"; fi
-launchctl bootout "$domain/$label" 2>/dev/null || true
-if [[ -d "$app" ]]; then mv "$app" "$backup/OPDTouchControl.app"; fi
 rollback() {
+    trap - ERR
+    set +e
     launchctl bootout "$domain/$label" 2>/dev/null || true
-    if [[ -d "$app" ]]; then mv "$app" "$backup/failed.app"; fi
+    if [[ ! -d "$backup/staged.app" && -d "$app" ]]; then
+        pluginkit -r "$app/$widget"
+        mv "$app" "$backup/failed.app"
+    fi
     if [[ -d "$backup/OPDTouchControl.app" ]]; then mv "$backup/OPDTouchControl.app" "$app"; fi
+    if [[ -d "$app" ]]; then
+        "$registration" -f "$app"
+        [[ ! -d "$app/$widget" ]] || pluginkit -a "$app/$widget"
+    fi
     if [[ -f "$backup/$label.plist" ]]; then
         cp -p "$backup/$label.plist" "$agents/$label.plist"
         launchctl bootstrap "$domain" "$agents/$label.plist"
@@ -44,6 +52,8 @@ rollback() {
     fi
 }
 trap rollback ERR
+launchctl bootout "$domain/$label" 2>/dev/null || true
+if [[ -d "$app" ]]; then mv "$app" "$backup/OPDTouchControl.app"; fi
 mv "$backup/staged.app" "$app"
 install -m 644 "$here/$label.plist" "$agents/$label.plist"
 "$registration" -f "$app"
@@ -52,7 +62,8 @@ launchctl bootstrap "$domain" "$agents/$label.plist"
 ready=0
 for ((i=0; i<20; ++i)); do
     sleep 1
-    if launchctl print "$domain/$label" | grep 'state = running' >/dev/null &&
+    pid="$(launchctl print "$domain/$label" 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3; exit}' || true)"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" = "$(plutil -extract publisherPID raw /tmp/opd2515_control_state.json 2>/dev/null)" ]] &&
        plutil -extract keepAwake raw /tmp/opd2515_control_state.json >/dev/null 2>&1 &&
        pluginkit -m -v -i org.unixnu.OPDTouchControl.Widget | grep -F "$app/$widget" >/dev/null; then
         ready=1

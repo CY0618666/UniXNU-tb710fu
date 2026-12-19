@@ -1488,6 +1488,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
                        : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
     NSDictionary *dict = @{
+        @"publisherPID": @(getpid()),
         @"touchMode": modeName,
         @"keyboardVisible": @(kbdVis),
         @"rotationLocked": @(_cfg.rotationLocked),
