@@ -127,7 +127,7 @@ const OSMetaClass *find_meta_class(const char *name)
 bool resolve_slide(void)
 {
 	if (gWatchdogSlideKnown) {
-		return gWatchdogSlide != 0 && gWatchdogMeta != nullptr;
+		return gWatchdogMeta != nullptr;
 	}
 	gWatchdogSlideKnown = true;
 
@@ -137,18 +137,18 @@ bool resolve_slide(void)
 		return false;
 	}
 
+	/* Match Tb710fuInputProbe.cpp: on macOS ARM64 the prelinked kernel runs at
+	 * 0xfffffe00... which is numerically below the 0xfffffff0... static VA in
+	 * kernel-*-nm.txt; unsigned two's-complement wrap-around preserves exact
+	 * relative offsets for va + slide. */
 	uintptr_t actual = (uintptr_t)meta;
-	if (actual < kIOWatchdogMetaClassVA) {
-		printf("TB710FU Watchdog: metaclass below its static address\n");
-		return false;
-	}
-
 	uintptr_t slide = actual - kIOWatchdogMetaClassVA;
 	/* The kernel is mapped with 16 KiB pages; anything else means we matched
 	 * a different kernel (or a decoy metaclass) and every offset below would
 	 * be wrong. */
 	if ((slide & 0x3fffull) != 0) {
-		printf("TB710FU Watchdog: implausible kernel slide 0x%lx\n", (unsigned long)slide);
+		printf("TB710FU Watchdog: implausible kernel slide 0x%lx (actual=0x%lx)\n",
+		       (unsigned long)slide, (unsigned long)actual);
 		return false;
 	}
 
