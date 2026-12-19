@@ -572,7 +572,11 @@ public:
                     CFIndex len = sizeof(buf);
                     if (IOHIDDeviceGetReport(arr[0], kIOHIDReportTypeFeature,
                                              opd2515_touch::kTouchCtrlReportId, buf, &len) == kIOReturnSuccess &&
-                        len == (CFIndex)sizeof(buf)) {
+                        (len == (CFIndex)sizeof(buf) || len == (CFIndex)sizeof(buf) - 1)) {
+                        if (len == (CFIndex)sizeof(buf) - 1) {
+                            memmove(buf + 1, buf, sizeof(buf) - 1);
+                            buf[0] = opd2515_touch::kTouchCtrlReportId;
+                        }
                         opd2515_touch::TouchControlDecoded dec = {};
                         if (opd2515_touch::decodeTouchControlReport(buf, opd2515_touch::defaultGestureConfig(), dec)) {
                             outMode = dec.mode;
@@ -609,6 +613,11 @@ public:
                     ok = (IOHIDDeviceSetReport(arr[0], kIOHIDReportTypeFeature,
                                                opd2515_touch::kTouchCtrlReportId,
                                                buf, sizeof(buf)) == kIOReturnSuccess);
+                    if (!ok) {
+                        ok = (IOHIDDeviceSetReport(arr[0], kIOHIDReportTypeFeature,
+                                                   opd2515_touch::kTouchCtrlReportId,
+                                                   buf + 1, sizeof(buf) - 1) == kIOReturnSuccess);
+                    }
                     IOHIDDeviceClose(arr[0], kIOHIDOptionsTypeNone);
                 }
             }
