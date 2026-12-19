@@ -30,6 +30,13 @@ static void memorySample(id<MTLDevice> dev, int second) {
            (unsigned long long)dev.currentAllocatedSize, (unsigned long long)v.wire_count * vm_page_size);
 }
 static uint64_t ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+// Opt-in CPU timers keep GPU waits and preemption out of the encode cost.
+// The process clock also accounts for work on the driver submission thread.
+static uint64_t cpuTime(clockid_t clock) {
+    struct timespec t;
+    if (clock_gettime(clock, &t)) { perror("clock_gettime"); exit(13); }
+    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
 enum { W = 3200, H = 2000, Side = 80, Cols = W/Side, Rows = H/Side, N = Cols*Rows };
 static id<MTLBuffer> stream(id<MTLDevice> dev, BOOL color) {
     IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{
@@ -120,8 +127,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     rp.depthAttachment.storeAction = MTLStoreActionStore;
     rp.depthAttachment.clearDepth = 1.0;
     BOOL sample = getenv("TB710FU_GRID_MEMORY") != NULL;
+    BOOL cpu = getenv("TB710FU_GRID_CPU") != NULL;
     if (sample) memorySample(dev, -1);
     for (int f=0;f<frames;++f) { @autoreleasepool {
+        uint64_t p0 = cpu ? cpuTime(CLOCK_PROCESS_CPUTIME_ID) : 0;
+        uint64_t c0 = cpu ? cpuTime(CLOCK_THREAD_CPUTIME_ID) : 0;
         uint64_t t0 = ns();
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
@@ -139,10 +149,18 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         [enc endEncoding];
         uint64_t t1 = ns();
+        uint64_t c1 = cpu ? cpuTime(CLOCK_THREAD_CPUTIME_ID) : 0;
         [cb commit];
         uint64_t t2 = ns();
+        uint64_t c2 = cpu ? cpuTime(CLOCK_THREAD_CPUTIME_ID) : 0;
         [cb waitUntilCompleted];
         uint64_t t3 = ns();
+        if (cpu) {
+            uint64_t c3 = cpuTime(CLOCK_THREAD_CPUTIME_ID);
+            uint64_t p3 = cpuTime(CLOCK_PROCESS_CPUTIME_ID);
+            printf("cpu_ns %d encode=%llu commit=%llu wait=%llu process=%llu\n",
+                   f, c1-c0, c2-c1, c3-c2, p3-p0);
+        }
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"command %@",cb.error); return 9; }
         printf("frame %d %llu %llu %llu %llu\n",f,t1-t0,t2-t1,t3-t2,t3-t0);
         if (f!=frames-1 && frames>6) continue;
