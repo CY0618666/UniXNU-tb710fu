@@ -1,14 +1,23 @@
-Subject: [TB710FU tests] Validate batched A750 VFD writes after the fetch fixture
+Subject: [TB710FU tests] Validate batched VFD writes on the NativeMetal main fixture
 
-Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
-Upstream-Ref: UniXNU/NativeMetal@119cfa7bb3f8806385feafb6721ab4a53b6be890
+Origin-Commit: e276d9a7e7e23dcb16dacec585eafc67e9011259
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -1030,6 +1030,57 @@
+@@ -783,6 +783,7 @@
+     }
+ }
+
++std::vector<std::pair<uint32_t,uint32_t>> extract_reg_writes(const uint32_t *, uint32_t);
+ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+     const uint64_t as_gen = 7;
+     NmA740Tiled63Layout d_tiled{};
+@@ -1189,6 +1190,64 @@
+     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
      assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
      nm_pm4_a740_result_free(&res);
-
++
 +    // Check the expanded register stream, independent of how PKT4s are grouped.
 +    {
 +        auto layout = vi;
@@ -22,6 +31,9 @@ Upstream-Ref: UniXNU/NativeMetal@119cfa7bb3f8806385feafb6721ab4a53b6be890
 +            layout.attrs[i].buffer_index = i;
 +            layout.attrs[i].dst_regid = 4u * i;
 +        }
++        layout.attrs[0].vertex_format = NM_VTX_FMT_USHORT2;
++        layout.attrs[0].dst_regid |= 0x1000u;
++        layout.attrs[1].vertex_format = NM_VTX_FMT_USHORT2;
 +        auto list = cmds;
 +        list[3].payload_offset = push_pod(layout).first;
 +        list[11].inline_args[1] |= 3u;
@@ -54,12 +66,26 @@ Upstream-Ref: UniXNU/NativeMetal@119cfa7bb3f8806385feafb6721ab4a53b6be890
 +            assert(has(REG_A6XX_VFD_FETCH_INSTR(i) + 1, 1));
 +            bool found = false;
 +            for (auto [reg, val] : writes)
-+                if (reg == REG_A6XX_VFD_FETCH_INSTR(i) && (val & 0xfu) == i) found = true;
++                if (reg == REG_A6XX_VFD_FETCH_INSTR(i) && (val & 0xfu) == i) {
++                    if (i < 2) assert(bool(val & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == (i == 0));
++                    found = true;
++                }
 +            assert(found);
 +        }
 +        nm_pm4_a740_result_free(&output);
 +        puts("TB710FU VFD 16-slot and signed draw checks passed");
 +    }
 
-     // PL186: exercise actual PM4 output for normal, fetch, duplicate fetch,
-     // normal. Use the existing upstream fixture, preserving its assertions.
+     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
+     {
+@@ -16021,6 +16080,10 @@
+ }
+
+ int main(int argc, char **argv) {
++    if (argc == 2 && !std::strcmp(argv[1], "--tb710fu-vfd")) {
++        test_phase3_layer1_sysmem_3d_and_negatives(nullptr);
++        return 0;
++    }
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
