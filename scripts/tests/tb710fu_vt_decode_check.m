@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <time.h>
+#include <string.h>
 
 struct DecodeCounts {
     atomic_uint pictures;
@@ -48,8 +49,14 @@ static AVAssetTrack *video_track(AVURLAsset *asset)
     return track;
 }
 
-static int verify_clip(NSString *path)
+static uint64_t now_ns(void)
 {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
+static int verify_clip(NSString *path, bool firstFrame)
+{
+    const uint64_t started = now_ns();
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
     AVAssetTrack *track = video_track(asset);
     if (!track) {
@@ -57,6 +64,7 @@ static int verify_clip(NSString *path)
         return 1;
     }
 
+    const uint64_t trackReady = now_ns();
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:NULL];
     AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:track
                                                                       outputSettings:nil];
@@ -70,6 +78,8 @@ static int verify_clip(NSString *path)
         return 1;
     }
 
+    const uint64_t readerReady = now_ns();
+    uint64_t firstSample = 0, decoderReady = 0;
     struct DecodeCounts counts = {0};
     VTDecompressionSessionRef decoder = NULL;
     OSStatus status = noErr;
@@ -84,6 +94,7 @@ static int verify_clip(NSString *path)
             continue;
         }
         if (!decoder) {
+            firstSample = now_ns();
             CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
             const FourCharCode codec = format ? CMFormatDescriptionGetMediaSubType(format) : 0u;
             if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC) {
@@ -97,6 +108,7 @@ static int verify_clip(NSString *path)
             VTDecompressionOutputCallbackRecord callback = {picture, &counts};
             status = VTDecompressionSessionCreate(kCFAllocatorDefault, format,
                 (__bridge CFDictionaryRef)requireHardware, NULL, &callback, &decoder);
+            decoderReady = now_ns();
             if (status != noErr) {
                 CFRelease(sample);
                 break;
@@ -109,7 +121,7 @@ static int verify_clip(NSString *path)
             NULL, NULL);
         accepted += (unsigned)CMSampleBufferGetNumSamples(sample);
         CFRelease(sample);
-        if (status != noErr) break;
+        if (status != noErr || firstFrame) break;
     }
 
     bool hardware = false;
@@ -134,18 +146,35 @@ static int verify_clip(NSString *path)
                (fmt >> 8) & 255, fmt & 255, (decoded - 1) * 1e9 / (last - first));
     printf("hardware=%d submitted=%u input_frames=%u decoded=%u callback_errors=%u status=%d\n",
            hardware, submitted, accepted, decoded, errors, status);
+    if (firstFrame) {
+        // A single compressed sample can contain more than one frame. Drain the
+        // decoder before cancelling and require a callback for every input.
+        BOOL readOK = reader.status == AVAssetReaderStatusReading ||
+                      reader.status == AVAssetReaderStatusCompleted;
+        [reader cancelReading];
+        if (!hardware || status != noErr || !readOK || submitted != 1 || !accepted ||
+            decoded != accepted || errors || !firstSample || !decoderReady || first < decoderReady)
+            return 1;
+        printf("track_ms=%.3f reader_ms=%.3f sample_ms=%.3f session_ms=%.3f "
+               "decode_ms=%.3f first_output_ms=%.3f\n",
+               (trackReady - started) / 1e6, (readerReady - trackReady) / 1e6,
+               (firstSample - readerReady) / 1e6, (decoderReady - firstSample) / 1e6,
+               (first - decoderReady) / 1e6, (first - started) / 1e6);
+        return 0;
+    }
     return hardware && status == noErr && reader.status == AVAssetReaderStatusCompleted &&
            accepted > 0 && decoded == accepted && errors == 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fputs("Usage: tb710fu-vt-decode-check SHORT_H264_OR_HEVC_CLIP\n", stderr);
+    const bool firstFrame = argc == 3 && !strcmp(argv[1], "--first-frame");
+    if (argc != 2 && !firstFrame) {
+        fputs("Usage: tb710fu-vt-decode-check [--first-frame] SHORT_H264_OR_HEVC_CLIP\n", stderr);
         return 2;
     }
     @autoreleasepool {
-        NSString *path = [NSString stringWithUTF8String:argv[1]];
-        return path ? verify_clip(path) : 2;
+        NSString *path = [NSString stringWithUTF8String:argv[firstFrame ? 2 : 1]];
+        return path ? verify_clip(path, firstFrame) : 2;
     }
 }
