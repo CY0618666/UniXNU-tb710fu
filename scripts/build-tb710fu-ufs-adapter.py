@@ -22,6 +22,7 @@ PATCHES = (
     ROOT / 'patches/ufs/0013-tb710fu-sm8650-ufs4-irq-zerocopy.patch',
     ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
     ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
+    ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
 )
 
 
