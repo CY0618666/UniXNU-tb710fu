@@ -226,7 +226,13 @@ void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(owner);
     if (!self) return;
     self->tickOnce();
-    if (sender) sender->setTimeoutMS(kTickMs);
+    if (sender) {
+        const bool idle = (self->stage == Tb710fuAudioStreaming &&
+                           self->graph.step == Tb710fuGraphRunning &&
+                           self->streamMask == 0u &&
+                           __atomic_load_n(&self->ringCount, __ATOMIC_RELAXED) == 0u);
+        sender->setTimeoutMS(idle ? 50u : kTickMs);
+    }
 }
 
 /* ------------------------------ bring-up stages ------------------------------ */

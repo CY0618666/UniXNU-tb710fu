@@ -317,6 +317,7 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         if (on && !micHwOk) micHwInitDone = 0;
     }
     streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
+    if (on && tick) tick->setTimeoutMS(kTickMs);
     const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
     IOLockUnlock(stateLock);
     return running;
@@ -346,8 +347,7 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
         tb710fu_audio_clear_dma(reinterpret_cast<volatile uint32_t *>(playbackVa),
                                 TB710FU_AUDIO_CHUNK_BYTES / sizeof(uint32_t));
     } else {
-        for (uint32_t i = 0; i < samples; ++i) destination[i] = source[i];
-        tb710fu_audio_apply_gain(destination, samples, volumeDb);
+        tb710fu_audio_copy_gain(destination, source, samples, volumeDb);
     }
 
     uint64_t ctr = 0;
