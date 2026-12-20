@@ -35,8 +35,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +                                cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
 +            }
 +        } else {
-+            [cb waitUntilScheduled];
-+            if (cb.status == MTLCommandBufferStatusError || cb.error != nil) {
++            [cb waitUntilCompleted];
++            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
 +                nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
 +                                (unsigned long)cb.status,
 +                                cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
