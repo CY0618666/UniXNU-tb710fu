@@ -1,4 +1,4 @@
-Subject: [TB710FU] Use arena vertex VA table, async tiled replaceRegion and per-slot tex/sampler dirty masks
+Subject: [TB710FU] Use arena vertex VA table and per-slot tex/sampler dirty masks
 
 Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
 Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
@@ -18,33 +18,7 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      BOOL _primitiveRestartEnabled;
      BOOL _hasCustomPrimitiveRestartIndex;
      uint32_t _primitiveRestartIndex;
-@@ -15286,11 +15292,20 @@
-                      options:MTLBlitOptionNone];
-         [blit endEncoding];
-         [cb commit];
--        [cb waitUntilCompleted];
--        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
--            nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
--                            (unsigned long)cb.status,
--                            cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
-+        if (_iosurface != nil) {
-+            [cb waitUntilCompleted];
-+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-+                nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
-+                                (unsigned long)cb.status,
-+                                cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
-+            }
-+        } else {
-+            [cb waitUntilCompleted];
-+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-+                nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
-+                                (unsigned long)cb.status,
-+                                cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
-+            }
-         }
-         return;
-     }
-@@ -28941,6 +28956,12 @@
+@@ -28941,6 +28947,12 @@
      enc->_vsDirtyVbSlotMask = 0u;
      enc->_fsDirtyBufMask = 0u;
      enc->_fsDirectUboDirtyBufMask = 0u;
@@ -187,7 +161,7 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +                __unsafe_unretained NMV2TransientBO *table = nil;
 +                uint64_t tableOff = 0ULL;
 +                if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, vertexAddresses, sizeof(vertexAddresses),
-+                                                    64u, &table, &tableOff) ||
++                                                    sizeof(vertexAddresses), &table, &tableOff) ||
 +                    !table || !table->_res.token_id || !table->_res.gpu_va ||
 +                    nm_a740_pack_ubo_descriptor(table->_res.gpu_va + tableOff, sizeof(vertexAddresses),
                                                  slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {

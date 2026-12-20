@@ -62,8 +62,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0035-reclaim-shader-scratch-on-pressure.patch",
     "patches/native-metal/0036-reuse-clean-indirect-state.patch",
     "patches/native-metal/0037-a750-gmem-fusion-d32s8-ubwc-dead-store-and-ds-clear-seam.patch",
-    "patches/native-metal/0038-a750-enable-vsc-partial-skip-and-scoped-sds-guard.patch",
-    "patches/native-metal/0039-a750-restore-native-fp16-in-air-to-nir.patch",
+    "patches/native-metal/0038-a750-flat-tls-per-draw-sds-dedup.patch",
     "patches/native-metal/0040-objc-arena-vertex-va-async-upload-and-tex-dirty-masks.patch",
 )
 

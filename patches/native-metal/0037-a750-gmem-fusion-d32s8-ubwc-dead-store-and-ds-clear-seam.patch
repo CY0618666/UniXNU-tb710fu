@@ -520,8 +520,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 -    let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
 -    let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
 +    let is_a750 = chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-+    let max_fused_pass_ops: usize = if allow_subset_mrt { if is_a750 { 8192 } else { 1024 } } else { 192 };
-+    let max_fused_pass_draws: usize = if allow_subset_mrt { if is_a750 { 1024 } else { 128 } } else { 48 };
++    let max_fused_pass_ops: usize = if allow_subset_mrt { if is_a750 { 32768 } else { 1024 } } else { 192 };
++    let max_fused_pass_draws: usize = if allow_subset_mrt { if is_a750 { 4096 } else { 128 } } else { 48 };
      let precheck_max_ops: usize = if allow_single_tile_boost { max_fused_pass_ops * 4 } else { max_fused_pass_ops };
      let precheck_max_draws: usize = if allow_single_tile_boost { max_fused_pass_draws * 4 } else { max_fused_pass_draws };
  
