@@ -61,6 +61,17 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0034-share-live-shader-scratch.patch",
     "patches/native-metal/0035-reclaim-shader-scratch-on-pressure.patch",
     "patches/native-metal/0036-reuse-clean-indirect-state.patch",
+    "patches/native-metal/0037-a750-gmem-fusion-d32s8-ubwc-dead-store-and-ds-clear-seam.patch",
+    "patches/native-metal/0038-a750-flat-tls-per-draw-sds-dedup.patch",
+    "patches/native-metal/0040-objc-arena-vertex-va-async-upload-and-tex-dirty-masks.patch",
+    "patches/native-metal/0041-objc-async-readonly-shadow-sync-and-ws-offload.patch",
+    "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch",
+    "patches/native-metal/0043-objc-prefault-iosurface-before-bo-import.patch",
+    "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
+    "patches/native-metal/0045-metal-plan-incremental-fused-gmem-budget.patch",
+    "patches/native-metal/0046-objc-small-buffer-view-pool-and-arc-hotpath.patch",
+    "patches/native-metal/0047-metal-plan-blit-byte-range-hazards-and-ro-ds-skip.patch",
+    "patches/native-metal/0048-a750-small-cp-memcpy-coalesce.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
@@ -484,7 +495,7 @@ def build_native_metal_v2(
     )
 
     # 3. Compile RustPacBoundary.c, cpp/pm4-a740, cpp/air-to-nir, and NativeAdrenoMetalV2.mm
-    common_flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-O2", "-g", "-DNDEBUG=1", "-fstack-protector-strong"]
+    common_flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-O3", "-g", "-DNDEBUG=1", "-fstack-protector-strong"]
     pac_obj = obj_dir / "RustPacBoundary.o"
     jobs: list[tuple[list[str | Path], Path]] = [
         ([tools["clang"], *common_flags, "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", pac_c, "-o", pac_obj], pac_obj)

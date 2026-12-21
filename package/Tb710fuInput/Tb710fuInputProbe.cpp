@@ -273,6 +273,7 @@ void kbd_enqueue_item(const KbdInjectItem &item)
     if (next != gKbdQueueTail) {
         gKbdQueue[gKbdQueueHead] = item;
         gKbdQueueHead = next;
+        IOLockWakeup(gKbdQueueLock, &gKbdQueueHead, true);
     }
     IOLockUnlock(gKbdQueueLock);
 }
@@ -1699,6 +1700,9 @@ void kbd_inject_thread_entry(void *, wait_result_t)
         bool have = false;
         if (gKbdQueueLock) {
             IOLockLock(gKbdQueueLock);
+            while (gKbdQueueTail == gKbdQueueHead && !gStop) {
+                IOLockSleep(gKbdQueueLock, &gKbdQueueHead, THREAD_UNINT);
+            }
             if (gKbdQueueTail != gKbdQueueHead) {
                 item = gKbdQueue[gKbdQueueTail];
                 gKbdQueueTail = (gKbdQueueTail + 1u) % kKbdQueueCap;
@@ -1707,7 +1711,7 @@ void kbd_inject_thread_entry(void *, wait_result_t)
             IOLockUnlock(gKbdQueueLock);
         }
         if (!have) {
-            IOSleep(4);
+            if (!gStop) IOSleep(4);
             continue;
         }
         if (item.type == 0u) {
@@ -3711,6 +3715,11 @@ extern "C" void tb710fu_input_stop(void)
 {
     __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
     gStop = 1;
+    if (gKbdQueueLock) {
+        IOLockLock(gKbdQueueLock);
+        IOLockWakeup(gKbdQueueLock, &gKbdQueueHead, false);
+        IOLockUnlock(gKbdQueueLock);
+    }
     TB710FU_LOG("stop requested\n");
 }
 

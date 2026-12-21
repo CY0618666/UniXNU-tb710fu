@@ -444,6 +444,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        // same range twice and reset a display the base had already brought up.\n'
          '        IOLog("TB710FU GopDisplay: startDisplay 3/4 before startHardware\\n");\n'
          '        if(!bootMapping && !startHardware()){IOLog("TB710FU GopDisplay: startHardware failed\\n");return false;}\n'
+         '        if(primary)native_legacy_set_refresh_properties(this);\n'
          '        IOLog("TB710FU GopDisplay: startDisplay 4/4 after startHardware\\n");\n'
          '        IOLog("TB710FU GopDisplay: startHardware ok boot=%p primary=%u\\n",(void*)bootMapping,primary?1u:0u);\n'),
         ('        PE_Video video={};IOService *provider=getProvider();\n'
@@ -814,7 +815,20 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('    uint64_t vsyncInterval=0,vsyncNext=0;\n',
          '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'
          '    uint32_t tbTargetHz=0;\n'
-         '    uint8_t tbVsyncDiv=0;\n'),
+         '    uint8_t tbVsyncDiv=0;\n'
+         '    uint32_t refreshPublishedHz=0;\n'),
+        ('    void vsyncTick() {\n'
+         '        vsyncArmed=false;\n',
+         '    void syncRefreshProperties(unsigned measured) {\n'
+         '        if(!measured || measured>240u || measured==refreshPublishedHz)return;\n'
+         '        tbTargetHz=measured;\n'
+         '        const uint32_t timing=(measured==60u)?(kDisplayTimingID+1u):((measured==144u)?(kDisplayTimingID+2u):kDisplayTimingID);\n'
+         '        setProperty("DPTimingModeId",timing,32);\n'
+         '        if(primary)native_legacy_set_refresh_properties(this);\n'
+         '        refreshPublishedHz=measured;\n'
+         '    }\n'
+         '    void vsyncTick() {\n'
+         '        vsyncArmed=false;\n'),
         ('        unsigned hz=native_legacy_refresh_hz();\n'
          '        if(hz<=60 || hz>240)return true;\n'
          '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
@@ -823,9 +837,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        words[0]=interval;words[1]=machTime;\n'
          '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n'
          '        native_legacy_vsync_observed(5,hz);\n',
-         '        unsigned hz=native_legacy_refresh_hz();\n'
-         '        const unsigned effHz=(tbTargetHz==60u)?60u:((tbTargetHz==144u)?144u:((tbTargetHz==120u)?120u:hz));\n'
-         '        if(effHz<60 || effHz>240 || (effHz==60u && tbTargetHz!=60u))return true;\n'
+         '        unsigned hz=tbTargetHz;\n'
+         '        if(!hz)hz=native_legacy_scanout_hz();\n'
+         '        if(!hz)hz=native_legacy_refresh_hz();\n'
+         '        const unsigned effHz=(hz<60u || hz>240u)?native_legacy_refresh_hz():hz;\n'
+         '        if(effHz<60 || effHz>240)return true;\n'
          '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
          '        const uint64_t interval=(1ull<<32)/effHz;\n'
          '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
@@ -843,6 +859,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
 """,
          """        const unsigned measured=native_legacy_vblank_hz();
+         syncRefreshProperties(measured);
         if(measured && measured!=vsyncHz) {
             nanoseconds_to_absolutetime(1000000000ull/measured,&vsyncInterval);
             vsyncHz=measured;
