@@ -66,6 +66,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0040-objc-arena-vertex-va-async-upload-and-tex-dirty-masks.patch",
     "patches/native-metal/0041-objc-async-readonly-shadow-sync-and-ws-offload.patch",
     "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch",
+    "patches/native-metal/0043-objc-prefault-iosurface-before-bo-import.patch",
+    "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
