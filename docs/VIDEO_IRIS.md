@@ -42,6 +42,69 @@ Main10 clip. Test WebKit separately. Its GPU process used WebGL 2, but
 the system sandbox denied opening AppleVideoToolboxParavirtualizationDriver
 on this physical device. WebKit fell back to software HEVC playback.
 
+### Safari on the tablet
+
+For high refresh on macOS 27.3 (26C5035r), open Safari settings, go to
+Advanced and enable **Show features for web developers**. In Feature Flags,
+search for **Prefer Page Rendering Updates near 60fps** and clear the
+checkbox. Restore the previous developer menu visibility and relaunch
+Safari after saving any open forms. Recheck the checkbox to undo the change.
+The setting applies to the current user's Safari profile. Verify it with
+
+```sh
+defaults read com.apple.Safari WebKitExperimentalPreferPageRenderingUpdatesNear60FPSEnabled
+```
+
+On PL206 the unchecked value was 0. A visible page scrolling 7 CSS pixels
+per animation callback for 240 intervals rose from about 72 to 143–144
+callbacks per second on repeat passes. The median interval fell from 14 to
+7 ms. Record the first pass separately. It still had a 405 ms interval after
+relaunch. These measurements track page callbacks, not panel scanout.
+
+For a separate decode check, stop other video. Run the first command before
+and after playing a known clip in Safari's own inline video element.
+The second command checks for a denial from the matching WebKit GPU process
+at startup.
+
+```sh
+sysctl -n hw.tb710fu_iris33_status | grep 'iris33-vtpv:'
+/usr/bin/log show --last 5m --style compact --predicate 'subsystem == "com.apple.sandbox.reporting" AND eventMessage CONTAINS "AppleVideoToolboxParavirtualizationDriver"'
+```
+
+Compare the driver picture count (`pic`) against the known frame count.
+PL206 presented 240 frames of 4K HEVC in Safari with zero additional
+Iris pictures. A service open, a smooth page or a successful VideoToolbox
+test in another process cannot establish Safari hardware decoding.
+
+### Capture display and Iris activity during a stall
+
+Build the sampler on the tablet. Run it from SSH and save stdout on the
+host so a tablet reset does not discard the last complete sample.
+
+```sh
+xcrun clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+  -O2 -framework CoreVideo scripts/tests/tb710fu_display_iris_watch.c \
+  -o /tmp/tb710fu-display-watch
+/tmp/tb710fu-display-watch 45
+```
+
+The initial row establishes the baseline. For later rows, divide `ticks`
+by the elapsed monotonic seconds between rows. The sampler uses the older
+CoreVideo display link API so it can run without a foreground window.
+Display callbacks can continue when Safari stalls. The sampler can also
+affect idle behavior, so keep it off during sleep or power measurements.
+If SSH stops, compare the last timestamp with independent CDC `gpu`,
+`disp`, `cores` and `iris` reports. Loss of SSH alone does not prove a
+kernel hang.
+
+With other video stopped, test normal completion, seeking near the end
+and early teardown on the same inline video element for each codec.
+Check the driver's cumulative `pic`, `sessions`, `err` and `ioc_err`.
+Run the hardware-required check above separately with the same clip
+and verify that `pic` increases by its decoded frame count.
+
+### Optional external playback
+
 Launch Iris Player without a file to open its temporary WebKit session.
 Enter an HTTPS page URL, load the video, select **原生播放**, and check
 the destination host before confirming. **返回网页** returns to the page.

@@ -410,7 +410,11 @@ try {
         else { $fullMetaHash = $digest; $oldMeta = Hash-Bytes ([byte[]]([IO.File]::ReadAllBytes($dst)[0..4095])) }
     }
     if ((Get-FileHash -LiteralPath $BootBackupPath).Hash -ne $bootSha) {throw 'Boot backup mismatch'}
-    if ($flagA -ne 0x73 -or $flagB -notin @(0x0f,0x17,0x1f,0x27,0x2f,0x37,0x3f,0x77,0x7f)) {throw 'unexpected slot state'}
+    # The active A slot may carry the boot-success marker (bit 3) after a
+    # normal boot.  0x73 is the baseline state, 0x7B adds the boot-success
+    # marker, and 0x3A is the observed inactive-A state after an AB retry
+    # transition. Keep the B retry-state allowlist exact.
+    if ($flagA -notin @(0x3a,0x73,0x7b) -or $flagB -notin @(0x0f,0x17,0x1f,0x27,0x2f,0x37,0x3f,0x77,0x7f)) {throw 'unexpected slot state'}
     foreach ($copy in @($backup,$primary)) {
         $before = Read-Blocks $copy.Lba 1
         [IO.File]::WriteAllBytes((Join-Path $folder "gpt-$($copy.Lba)-header.bin"),$before)
