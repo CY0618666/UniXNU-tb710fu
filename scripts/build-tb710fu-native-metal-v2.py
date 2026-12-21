@@ -68,6 +68,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch",
     "patches/native-metal/0043-objc-prefault-iosurface-before-bo-import.patch",
     "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
+    "patches/native-metal/0045-metal-plan-incremental-fused-gmem-budget.patch",
+    "patches/native-metal/0046-objc-small-buffer-view-pool-and-arc-hotpath.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
