@@ -116,8 +116,8 @@ ever marked volatile or empty.
          BOOL track = NO;
          NMV2_LOCK_RAW(_purgeLock) {
 @@ -14464,6 +14488,9 @@
-     return (NSUInteger)_parentRelativeSlice;
- }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
  - (uint64_t)gpuAddress {
 +    if (__builtin_expect(!_everPurgeable.load(std::memory_order_acquire), 1)) {
 +        return _res.gpu_va;
@@ -126,7 +126,7 @@ ever marked volatile or empty.
  }
  - (uint64_t)gpuHandle {
 @@ -14499,13 +14526,22 @@
-     return MTLResourceID{fallbackTok};
+     return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
  }
  - (uint64_t)allocationID {
 +    if (__builtin_expect(!_everPurgeable.load(std::memory_order_acquire), 1)) {
