@@ -70,6 +70,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
     "patches/native-metal/0045-metal-plan-incremental-fused-gmem-budget.patch",
     "patches/native-metal/0046-objc-small-buffer-view-pool-and-arc-hotpath.patch",
+    "patches/native-metal/0047-metal-plan-blit-byte-range-hazards-and-ro-ds-skip.patch",
+    "patches/native-metal/0048-a750-small-cp-memcpy-coalesce.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
