@@ -5,9 +5,9 @@
 // Hardware addresses verified against TB710FU sm8650.dtsi (qcom,sm8650-cpufreq-epss /
 // qcom,sm8650-epss-l3):
 //   domain 0 (0x17d91000): hw slots=2 (TB710FU logical cpu0: A520 E-core, MPIDR 0x000)
-//   domain 1 (0x17d92000): hw slots=2 (TB710FU logical cpu3,4: A720-low, MPIDR 0x500,0x600)
+//   domain 1 (0x17d92000): hw slots=2 (12 GB logical cpu4: A720-low, MPIDR 0x600)
 //   domain 2 (0x17d93000): hw slots=1 (TB710FU logical cpu5: Cortex-X4, MPIDR 0x700)
-//   domain 3 (0x17d94000): hw slots=3 (TB710FU logical cpu1,2: A720-high, MPIDR 0x300,0x400)
+//   domain 3 (0x17d94000): hw slots=3 (12 GB logical cpu1,2,3: A720-high, MPIDR 0x200,0x300,0x400)
 //   L3 EPSS  (0x17d90000): shared-offset vote 0x90, LUT 0x100
 //
 // Boot arg `tb710fu-cpufreq=<mode>` (default 4):
@@ -72,7 +72,11 @@ constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 6;
 constexpr uint64_t kDomainBase[kDomains] = {0x17d91000, 0x17d92000, 0x17d93000, 0x17d94000};
 constexpr unsigned kDomainHwSlots[kDomains] = {2, 2, 1, 3};
-constexpr unsigned kCpuDomain[kCpus] = {0, 3, 3, 1, 1, 2};
+// WARNING: SM8650Q-AB disables 2 of 8 physical cores per unit (binning varies per device).
+// Upstream 8GB unit had MPIDRs [0x000,0x300,0x400,0x500,0x600,0x700] (0x100/0x200 fused off) -> {0,3,3,1,1,2}.
+// This 12GB unit has MPIDRs [0x000,0x200,0x300,0x400,0x600,0x700] (0x100/0x500 fused off) -> {0,3,3,3,1,2}.
+// Every physical TB710FU unit MUST verify its own online MPIDRs/clusters before booting and setting kCpuDomain.
+constexpr unsigned kCpuDomain[kCpus] = {0, 3, 3, 3, 1, 2};
 constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
 constexpr uint32_t kRegEnable = 0x0;
@@ -186,6 +190,7 @@ unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
 uint64_t gGovWindowNs;
 uint32_t gGovChanges[kDomains];
+uint32_t gPeerRise[kDomains]; // Cumulative additional CPU votes since boot.
 uint32_t gGovMeanMHz[kDomains];
 uint32_t gGovMeanBusy[kDomains];
 volatile uint32_t gFrameWindows = 0;
@@ -473,6 +478,11 @@ void initEnabledWindows(bool applyStaticVote) {
 
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
+    unsigned peerEnabled = 1;
+    PE_parse_boot_argn("tb710fu-cpufreq-peer", &peerEnabled, sizeof(peerEnabled));
+    // Two normal 48 ms TSENS periods plus one 32 ms sampling interval.
+    uint64_t peerMaxAge = 0;
+    nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
@@ -482,8 +492,11 @@ void governorThread(void *, wait_result_t) {
     }
     unsigned cur[kDomains] = {};
     unsigned down[kDomains] = {};
-    unsigned quiet[kDomains] = {};
+    TbPower::CpuDomainActivity activity[kDomains] = {};
     bool ready[kDomains] = {};
+    unsigned deferred = 0;
+    for (unsigned d = 0; d < kDomains; ++d)
+        if (gDomain[d].voted < 0) deferred |= 1u << d;
     bool l3Ready = false;
     unsigned curL3 = 0;
     unsigned downL3 = 0;
@@ -583,7 +596,10 @@ void governorThread(void *, wait_result_t) {
             if (b > busy[d]) busy[d] = b;
         }
 
+        const bool hotDomain = load.update(busy);
         uint64_t maxPBusy = 0;
+        const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
+                               mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
         const int gpuTemp = tb710fu_a750_temp_deci_c();
         // High-performance SM8650 thermal envelope: keep full 3.30 GHz X4 + 2.96 GHz A720
         // uncapped below 88C so 120+ Hz gaming never gets single-thread throttled (previous
@@ -598,6 +614,7 @@ void governorThread(void *, wait_result_t) {
         const uint32_t *thermalCapKHz = (gpuTemp >= 920) ? kHotCapKHz
                                                          : ((gpuTemp >= 880) ? kWarmCapKHz : nullptr);
         const unsigned downHold = (mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u);
+        unsigned newlyReady = 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -614,17 +631,18 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = l.count - 1;
                 setDomainLevel(d, cur[d]);
                 ready[d] = true;
+                newlyReady |= deferred & (1u << d);
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];
 
             // Attribute the elapsed interval to the vote in effect before this update.
-            mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
+            mhzNs[d] += static_cast<uint64_t>(w.votedKHz / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : 720u);
+            const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : TbPower::cpuTopPm);
             if (busy[d] < topBusy) {
                 const uint64_t utilMul = highFps ? 145u : 135u;
-                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
+                const uint64_t need = static_cast<uint64_t>(w.votedKHz) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -641,11 +659,13 @@ void governorThread(void *, wait_result_t) {
                     ++want;
                 }
             }
-            if (d > 0) {
-                quiet[d] = busy[d] < 250 ? quiet[d] + 1 : 0;
-                if (quiet[d] < (fastPoll ? 16u : 6u)) {
-                    while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
-                }
+            // FrameStartup and active interaction already provide an equal or
+            // higher floor. Only consider CPU demand outside those windows.
+            const unsigned peerFloor = activity[d].update(
+                mode, d, busy[d], peerReady,
+                !screenOff, thermalCapKHz || gpuTemp <= 0);
+            if (d > 0 && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
+                while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
             uint32_t cap = thermalCapKHz ? thermalCapKHz[d] : l.khz[l.count - 1];
             if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
@@ -653,8 +673,6 @@ void governorThread(void *, wait_result_t) {
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
-                setDomainLevel(d, want);
-                ++changes[d];
             } else if (want < cur[d]) {
                 const bool overCap = l.khz[cur[d]] > cap;
                 if (overCap || ++down[d] >= downHold) {
@@ -662,11 +680,18 @@ void governorThread(void *, wait_result_t) {
                     const unsigned next = (!overCap && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
                     cur[d] = next;
                     down[d] = 0;
-                    setDomainLevel(d, next);
-                    ++changes[d];
                 }
             } else {
                 down[d] = 0;
+            }
+            // Keep this single-sample vote out of the normal downshift hold.
+            // The hot peer already selects fast polling; no extra wakeups.
+            unsigned vote = cur[d];
+            while (vote + 1 < l.count && l.khz[vote] < peerFloor && l.khz[vote + 1] <= cap) ++vote;
+            if (w.voted != l.index[vote]) {
+                if (vote > cur[d]) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
+                setDomainLevel(d, vote);
+                ++changes[d];
             }
         }
         // Sustained-load classification, evaluated once per window for L3 + DDR.
@@ -679,7 +704,6 @@ void governorThread(void *, wait_result_t) {
         uint64_t sumBusy = 0;
         for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
         const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        const bool hotDomain = load.update(busy);
         sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
 
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
@@ -762,6 +786,13 @@ void governorThread(void *, wait_result_t) {
             winNs = 0;
         }
         IOLockUnlock(gLock);
+
+        if (newlyReady) {
+            deferred &= ~newlyReady;
+            IOLog("TB710FU cpufreq: ready_late=%#x pending=%#x vote_mhz=%u/%u/%u/%u\n",
+                  newlyReady, deferred, gDomain[0].votedKHz / 1000, gDomain[1].votedKHz / 1000,
+                  gDomain[2].votedKHz / 1000, gDomain[3].votedKHz / 1000);
+        }
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable) {
@@ -877,7 +908,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
     initEnabledWindows(gMode >= 3);
     gStage = 2;
-    IOLog("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz\n",
+    IOLog("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz (boot requests, 0=unavailable)\n",
           gMode,
           gDomain[0].preKHz / 1000, gDomain[0].votedKHz / 1000,
           gDomain[1].preKHz / 1000, gDomain[1].votedKHz / 1000,
@@ -898,14 +929,17 @@ extern "C" void tb710fu_cpufreq_start(void) {
 extern "C" void tb710fu_cpufreq_report(void) {
     const int gpuTemp = tb710fu_a750_temp_deci_c();
     const unsigned tcap = (gpuTemp >= 920) ? 2u : ((gpuTemp >= 880) ? 1u : 0u);
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) peer_rise=%u/%u/%u\n",
            gMode, gStage, gFrameMs, gFramePct, tcap,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
            gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
            gDomain[3].votedKHz / 1000u, gCurBusyPm[3] / 10u,
            gL3.votedKHz / 1000u,
-           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail);
+           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail,
+           __atomic_load_n(&gPeerRise[1], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPeerRise[2], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPeerRise[3], __ATOMIC_RELAXED));
     unsigned targetMv[kDomains] = {};
     uint64_t windowNs = 0;
     uint32_t meanMHz[kDomains] = {}, meanBusy[kDomains] = {}, changes[kDomains] = {};
