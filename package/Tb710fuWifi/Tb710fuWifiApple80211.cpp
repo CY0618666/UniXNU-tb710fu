@@ -692,12 +692,15 @@ int apple80211(bool set, apple80211req &rq) {
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
       int error = copy_association(rq, a); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
-      // Accept open networks, 32-byte raw PMKs (cipher 6), and 8..63 byte passphrases or 64-byte hex PSKs
-      // across WPA/WPA2/WPA3-SAE/TKIP ciphers supplied by airportd.
-      const bool isRawPmk = (a.key_cipher == 6 && a.key_length == 32);
-      const bool isPassphrase = (a.key_length >= 8 && a.key_length <= 63);
-      const bool isHexPsk = (a.key_length == 64);
-      if (a.key_length && !isRawPmk && !isPassphrase && !isHexPsk) return EINVAL;
+      // airportd can supply different cipher tags for PSK and SAE passphrases.
+      if (a.key_length && a.key_length < 8) return EINVAL;
+      if (a.key_length == 64) {
+        for (unsigned i = 0; i < 64; i++) {
+          const unsigned c = a.key[i];
+          if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                (c >= 'A' && c <= 'F'))) return EINVAL;
+        }
+      }
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;

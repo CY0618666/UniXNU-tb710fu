@@ -180,7 +180,8 @@ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw
   uint32_t auth, local = 0;
   if (!rdev->ops->auth) return -EOPNOTSUPP;
   if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) ||
-      (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE)) return -EINVAL;
+      (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE &&
+       auth != NL80211_AUTHTYPE_FT)) return -EINVAL;
   nw_control_get_u32(request, NW_CONTROL_ATTR_LOCAL_ONLY, &local);
   if (local) return 0; /* cfg80211 no longer tracks local authentication state. */
   struct cfg80211_auth_request auth_request = { .auth_type = auth, .link_id = -1 };
