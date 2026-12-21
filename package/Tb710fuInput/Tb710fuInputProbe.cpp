@@ -46,6 +46,8 @@ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
+extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value) __attribute__((weak_import));
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
@@ -1418,10 +1420,28 @@ void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
     (void)submit_report(gPogoMouseDevice, gBuf->pogoMouseVtable, gPogoMouseReport, report, sizeof(report));
 }
 
+IOLock *gKeyboardLock = nullptr;
+
 void pogo_keyboard_submit(const uint8_t report[8])
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !report) return;
+    IOLock *lock = __atomic_load_n(&gKeyboardLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh) {
+            IOLock *expected = nullptr;
+            if (__atomic_compare_exchange_n(&gKeyboardLock, &expected, fresh, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                lock = fresh;
+            } else {
+                IOLockFree(fresh);
+                lock = expected;
+            }
+        }
+    }
+    if (lock) IOLockLock(lock);
     (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, report, 8u);
+    if (lock) IOLockUnlock(lock);
 }
 
 extern "C" unsigned native_legacy_vblank_hz(void) __attribute__((weak_import));
@@ -2840,35 +2860,110 @@ void keys_start(void)
     if (pogo_init(&gPogoState)) {
         auto pogoEntry = [](void *, wait_result_t) {
             bool wasAttached = false;
+            bool firstAttachDone = false;
+            bool connected = false;
+            uint32_t attachRxFrames = 0u;
+            uint32_t retryCount = 0u;
+            uint64_t lastKickNs = 0u;
+
+            auto emitKb = [&](bool force) {
+                uint8_t rep[8] = {};
+                unsigned n = 0u;
+                auto addUsage = [&](uint8_t u) {
+                    if (!u || n >= 6u) return;
+                    for (unsigned i = 0u; i < n; ++i) if (rep[2u + i] == u) return;
+                    rep[2u + n++] = u;
+                };
+                rep[0] = gPogoState.kbModifiers;
+                for (unsigned i = 0u; i < 6u; ++i) {
+                    uint8_t k = gPogoState.kbKeys[i];
+                    if (!k) continue;
+                    if (gPogoState.fnMode && k == 0x46u) k = 0x40u;
+                    addUsage(k);
+                }
+                for (unsigned i = 0u; i < 2u; ++i) {
+                    const uint16_t u = gPogoState.mmUsage[i];
+                    if (!u || u == 0x0398u || u == 0x0392u) continue;
+                    if (gPogoState.fnMode) {
+                        uint8_t fn = 0u;
+                        if (u == 0x00E2u) fn = 0x3Au;
+                        else if (u == 0x00EAu) fn = 0x3Bu;
+                        else if (u == 0x00E9u) fn = 0x3Cu;
+                        else if (u == 0x0391u) fn = 0x3Du;
+                        else if (u == 0x0070u) fn = 0x3Eu;
+                        else if (u == 0x006Fu) fn = 0x3Fu;
+                        else if (u == 0x0394u) fn = 0x41u;
+                        else if (u == 0x0395u) fn = 0x42u;
+                        addUsage(fn);
+                    } else if (u == 0x00E2u) { addUsage(0x7Fu); }
+                    else if (u == 0x00E9u) { addUsage(0x80u); }
+                    else if (u == 0x00EAu) { addUsage(0x81u); }
+                    else if (u == 0x0070u) { addUsage(0x69u); }
+                    else if (u == 0x006Fu) { addUsage(0x6Au); }
+                    else if (u == 0x0393u) { rep[0] |= 0x08u; addUsage(0x2Cu); }
+                    else if (u == 0x038Eu) { rep[0] |= 0x09u; addUsage(0x14u); }
+                }
+                if (force || memcmp(rep, gPogoState.lastKbReport, 8u) != 0) {
+                    memcpy(gPogoState.lastKbReport, rep, 8u);
+                    pogo_keyboard_submit(rep);
+                }
+            };
+
+            auto resetSession = [&]() {
+                connected = false;
+                gPogoState.parseState = 0u;
+                gPogoState.rxRawLen = 0u;
+                gPogoState.kbModifiers = 0u;
+                memset(gPogoState.kbKeys, 0, sizeof(gPogoState.kbKeys));
+                memset(gPogoState.mmUsage, 0, sizeof(gPogoState.mmUsage));
+                memset(gPogoState.lastKbReport, 0, sizeof(gPogoState.lastKbReport));
+                gPogoState.trackId = -1;
+                gPogoState.touchHavePrev = false;
+                gPogoState.accX = gPogoState.accY = 0;
+                gPogoState.scrollValid = false;
+                gPogoState.accScrollY = 0;
+                gPogoState.btnRaw = gPogoState.btnRawCount = gPogoState.btnCommitted = 0u;
+                gPogoState.physClickIsRight = false;
+                gPogoState.prevTouchButtons = 0u;
+                gPogoState.prevActiveCount = 0u;
+                gPogoState.tapPendingBtn = 0u;
+                gPogoState.tapReleaseNs = 0u;
+            };
+
             while (!gStop) {
                 if (!__atomic_load_n(&gPogoEnabled, __ATOMIC_ACQUIRE) || !gPogoState.mapped) {
                     IOSleep(100);
                     continue;
                 }
-                const bool nowAttached = (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u;
+                bool nowAttached = (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u;
+                if (!nowAttached && wasAttached) {
+                    IOSleep(30);
+                    nowAttached = (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u;
+                }
                 gPogoState.attached = nowAttached;
+                const uint64_t now = now_ns();
                 if (nowAttached && !wasAttached) {
                     wasAttached = true;
-                    gPogoState.rxRawLen = 0u;
-                    gPogoState.touchHavePrev = false;
-                    TB710FU_LOG("pogo: keyboard attached (GPIO81=0)\n");
+                    resetSession();
+                    attachRxFrames = gPogoState.rxFrames;
+                    retryCount = 0u;
+                    lastKickNs = now;
+                    if (firstAttachDone) {
+                        (void)pogo_vote_vrm_rails(&gPogoState);
+                        IOSleep(40);
+                    }
+                    firstAttachDone = true;
+                    TB710FU_LOG("pogo: keyboard attached (GPIO81=0 uart=%u rails=%u)\n",
+                                gPogoState.uartReady ? 1u : 0u, gPogoState.railsVoted ? 1u : 0u);
                     if (gPogoState.uartReady) {
-                        static const uint8_t wakeSeq[4] = {0x7Eu, 0x7Eu, 0x7Eu, 0x7Eu};
-                        pogo_uart_write_raw(&gPogoState, wakeSeq, sizeof(wakeSeq));
-                        IOSleep(20);
-                        uint8_t pwrCmd[5] = {0x6Au, 0x03u, 0x36u, 0x01u, 0x00u};
-                        uint8_t enc[32];
-                        size_t encLen = pogo_ppp_encode(pwrCmd, sizeof(pwrCmd),
-                                                        (uint8_t)(++gPogoState.txSeq), enc, sizeof(enc));
-                        if (encLen > 0u) {
-                            pogo_uart_write_raw(&gPogoState, enc, encLen);
-                            ++gPogoState.txFrames;
+                        if ((rd32(gPogoState.se7, TB710FU_GENI_STATUS) & TB710FU_GENI_S_STATUS_ACTIVE) == 0u) {
+                            pogo_se_arm_rx(&gPogoState);
                         }
+                        pogo_send_enable_seq(&gPogoState, true);
                     }
                 } else if (!nowAttached && wasAttached) {
                     wasAttached = false;
-                    gPogoState.rxRawLen = 0u;
-                    gPogoState.touchHavePrev = false;
+                    resetSession();
                     uint8_t emptyKb[8] = {};
                     pogo_keyboard_submit(emptyKb);
                     pogo_mouse_submit(0u, 0, 0, 0);
@@ -2882,71 +2977,222 @@ void keys_start(void)
                 uint8_t chunk[64];
                 const size_t n = pogo_uart_read_bytes(&gPogoState, chunk, sizeof(chunk));
                 for (size_t i = 0u; i < n; ++i) {
-                    if (gPogoState.rxRawLen >= sizeof(gPogoState.rxRaw)) {
-                        gPogoState.rxRawLen = 0u;
-                    }
-                    gPogoState.rxRaw[gPogoState.rxRawLen++] = chunk[i];
-                    if (chunk[i] == TB710FU_POGO_PPP_FLAG1 && gPogoState.rxRawLen > 5u) {
-                        uint8_t pay[128];
-                        int plen = pogo_ppp_decode_frame(gPogoState.rxRaw, gPogoState.rxRawLen, pay, sizeof(pay));
-                        if (plen > 0) {
-                            ++gPogoState.rxFrames;
-                            const uint8_t evt = pay[0];
-                            if (evt == TB710FU_POGO_EVT_KEYPRESS && plen >= 9) {
-                                pogo_keyboard_submit(&pay[1]);
-                            } else if (evt == TB710FU_POGO_EVT_TOUCH && plen >= 3) {
-                                const uint8_t buttons = pay[2] & 0x03u;
-                                const int fingers = (pay[1] > 1u) ? ((int)(pay[1] - 1u) / 5) : 0;
-                                int8_t dx = 0, dy = 0, wheel = 0;
-                                int activeFingers = 0;
-                                int32_t f0x = 0, f0y = 0;
-                                bool f0Down = false;
-                                for (int f = 0; f < fingers && (3 + 5 * f + 4) < plen; ++f) {
-                                    const size_t off = 3u + 5u * (size_t)f;
-                                    const bool down = (pay[off] & 0x01u) != 0u;
-                                    const int32_t fx = (int32_t)(pay[off + 1u] | (pay[off + 2u] << 8));
-                                    const int32_t fy = (int32_t)(pay[off + 3u] | (pay[off + 4u] << 8));
-                                    if (down) {
-                                        if (activeFingers == 0) {
-                                            f0Down = true;
-                                            f0x = fx;
-                                            f0y = fy;
+                    const uint8_t b = chunk[i];
+                    if (gPogoState.parseState == 0u) {
+                        if (b == TB710FU_POGO_PPP_FLAG1) {
+                            gPogoState.parseState = 1u;
+                            gPogoState.rxRawLen = 0u;
+                            gPogoState.rxRaw[gPogoState.rxRawLen++] = b;
+                        }
+                    } else if (gPogoState.parseState == 1u) {
+                        if (b == TB710FU_POGO_PPP_FLAG2) {
+                            gPogoState.parseState = 2u;
+                            gPogoState.rxRaw[gPogoState.rxRawLen++] = b;
+                        } else if (b != TB710FU_POGO_PPP_FLAG1) {
+                            gPogoState.parseState = 0u;
+                            gPogoState.rxRawLen = 0u;
+                        }
+                    } else {
+                        if (b == TB710FU_POGO_PPP_FLAG1) {
+                            if (gPogoState.rxRawLen < 4u) {
+                                gPogoState.parseState = 1u;
+                                gPogoState.rxRawLen = 1u;
+                                gPogoState.rxRaw[0] = TB710FU_POGO_PPP_FLAG1;
+                            } else {
+                                if (gPogoState.rxRawLen < sizeof(gPogoState.rxRaw)) {
+                                    gPogoState.rxRaw[gPogoState.rxRawLen++] = b;
+                                }
+                                uint8_t pay[128];
+                                const int plen = pogo_ppp_decode_frame(gPogoState.rxRaw, gPogoState.rxRawLen, pay, sizeof(pay));
+                                gPogoState.parseState = 0u;
+                                gPogoState.rxRawLen = 0u;
+                                if (plen <= 0) {
+                                    ++gPogoState.rxErrors;
+                                    continue;
+                                }
+                                const uint8_t evt = pay[0];
+                                if (evt == TB710FU_POGO_EVT_HOST_CMD_ECHO) {
+                                    ++gPogoState.echoFrames;
+                                    continue;
+                                }
+                                ++gPogoState.rxFrames;
+                                if (evt == TB710FU_POGO_EVT_KEYPRESS && plen >= 9) {
+                                    gPogoState.kbModifiers = pay[2];
+                                    memcpy(gPogoState.kbKeys, &pay[3], 6u);
+                                    emitKb(false);
+                                } else if (evt == TB710FU_POGO_EVT_MMKEY && plen >= 6) {
+                                    const uint16_t oldU[2] = { gPogoState.mmUsage[0], gPogoState.mmUsage[1] };
+                                    const uint16_t newU[2] = {
+                                        (uint16_t)(pay[2] | (pay[3] << 8)),
+                                        (uint16_t)(pay[4] | (pay[5] << 8)),
+                                    };
+                                    for (unsigned k = 0u; k < 2u; ++k) {
+                                        const uint16_t u = newU[k];
+                                        if (!u || u == oldU[0] || u == oldU[1]) continue;
+                                        if (u == 0x0398u) {
+                                            gPogoState.fnMode = !gPogoState.fnMode;
+                                            TB710FU_LOG("pogo: fnMode=%u\n", gPogoState.fnMode ? 1u : 0u);
+                                        } else if (u == 0x0392u) {
+                                            gPogoState.tpDisabled = !gPogoState.tpDisabled;
+                                            TB710FU_LOG("pogo: touchpad disabled=%u\n", gPogoState.tpDisabled ? 1u : 0u);
                                         }
-                                        ++activeFingers;
                                     }
-                                }
-                                if (f0Down && gPogoState.touchHavePrev) {
-                                    int32_t rx = (f0x - gPogoState.touchPrevX) / 2;
-                                    int32_t ry = (f0y - gPogoState.touchPrevY) / 2;
-                                    if (rx > 127) rx = 127;
-                                    if (rx < -127) rx = -127;
-                                    if (ry > 127) ry = 127;
-                                    if (ry < -127) ry = -127;
-                                    if (activeFingers >= 2) {
-                                        wheel = (int8_t)(-ry / 2);
-                                    } else {
-                                        dx = (int8_t)rx;
-                                        dy = (int8_t)ry;
+                                    gPogoState.mmUsage[0] = newU[0];
+                                    gPogoState.mmUsage[1] = newU[1];
+                                    emitKb(false);
+                                } else if (evt == TB710FU_POGO_EVT_SYNC_UPLINK) {
+                                    if (!connected) {
+                                        connected = true;
+                                        TB710FU_LOG("pogo: uplink sync (0x16) -> connected\n");
+                                        pogo_send_enable_seq(&gPogoState, false);
                                     }
-                                }
-                                gPogoState.touchHavePrev = f0Down;
-                                if (f0Down) {
-                                    gPogoState.touchPrevX = f0x;
-                                    gPogoState.touchPrevY = f0y;
-                                }
-                                if (buttons != gPogoState.prevTouchButtons || dx != 0 || dy != 0 || wheel != 0) {
-                                    gPogoState.prevTouchButtons = buttons;
-                                    pogo_mouse_submit(buttons, dx, dy, wheel);
+                                } else if (evt == TB710FU_POGO_EVT_TOUCH && plen >= 3 && !gPogoState.tpDisabled) {
+                                    const uint8_t rawButtons = pay[2] & 0x03u;
+                                    const unsigned fingers = (pay[1] > 1u) ? ((unsigned)(pay[1] - 1u) / 5u) : 0u;
+                                    if (fingers <= 4u && (size_t)plen >= 3u + 5u * fingers) {
+                                        int8_t actId[4];
+                                        int32_t actX[4], actY[4];
+                                        unsigned activeCount = 0u;
+                                        for (unsigned f = 0u; f < fingers; ++f) {
+                                            const size_t off = 3u + 5u * f;
+                                            if ((pay[off] & 0x01u) != 0u) {
+                                                actId[activeCount] = (int8_t)((pay[off] >> 4) & 0x0Fu);
+                                                actX[activeCount] = (int32_t)(pay[off + 1u] | (pay[off + 2u] << 8));
+                                                actY[activeCount] = (int32_t)(pay[off + 3u] | (pay[off + 4u] << 8));
+                                                ++activeCount;
+                                            }
+                                        }
+                                        if (rawButtons == gPogoState.btnRaw) {
+                                            if (gPogoState.btnRawCount < 2u) ++gPogoState.btnRawCount;
+                                        } else {
+                                            gPogoState.btnRaw = rawButtons;
+                                            gPogoState.btnRawCount = 1u;
+                                        }
+                                        if (gPogoState.btnRawCount >= 2u && gPogoState.btnCommitted != gPogoState.btnRaw) {
+                                            const uint8_t prevB = gPogoState.btnCommitted;
+                                            gPogoState.btnCommitted = gPogoState.btnRaw;
+                                            if (prevB == 0u && gPogoState.btnCommitted == 1u && activeCount >= 2u)
+                                                gPogoState.physClickIsRight = true;
+                                            else if (gPogoState.btnCommitted == 0u)
+                                                gPogoState.physClickIsRight = false;
+                                        }
+                                        uint8_t outButtons = gPogoState.btnCommitted;
+                                        if (outButtons == 1u && gPogoState.physClickIsRight) outButtons = 2u;
+                                        if (outButtons != 0u) {
+                                            gPogoState.tapPendingBtn = 0u;
+                                            gPogoState.tapReleaseNs = 0u;
+                                        }
+                                        auto abs32 = [](int32_t v) { return v < 0 ? -v : v; };
+                                        if (activeCount > 0u && gPogoState.prevActiveCount == 0u) {
+                                            gPogoState.tapStartNs = now;
+                                            gPogoState.tapMaxFingers = (uint8_t)activeCount;
+                                            gPogoState.tapStartX = actX[0];
+                                            gPogoState.tapStartY = actY[0];
+                                            gPogoState.tapMoved = false;
+                                            gPogoState.tapPhysClicked = (rawButtons != 0u);
+                                        } else if (activeCount > 0u) {
+                                            if (activeCount > gPogoState.tapMaxFingers) gPogoState.tapMaxFingers = (uint8_t)activeCount;
+                                            if (rawButtons != 0u) gPogoState.tapPhysClicked = true;
+                                            if (activeCount == 1u &&
+                                                (abs32(actX[0] - gPogoState.tapStartX) > 95 || abs32(actY[0] - gPogoState.tapStartY) > 95))
+                                                gPogoState.tapMoved = true;
+                                        } else if (activeCount == 0u && gPogoState.prevActiveCount > 0u) {
+                                            const uint64_t ms = (now >= gPogoState.tapStartNs) ? ((now - gPogoState.tapStartNs) / 1000000ull) : 999ull;
+                                            if (!gPogoState.tapMoved && !gPogoState.tapPhysClicked && outButtons == 0u && ms >= 12ull && ms <= 260ull) {
+                                                if (gPogoState.tapMaxFingers == 1u || gPogoState.tapMaxFingers == 2u) {
+                                                    gPogoState.tapPendingBtn = gPogoState.tapMaxFingers;
+                                                    gPogoState.tapReleaseNs = now + 20000000ull;
+                                                }
+                                            }
+                                        }
+                                        gPogoState.prevActiveCount = (uint8_t)activeCount;
+
+                                        int8_t dx = 0, dy = 0, wheel = 0;
+                                        auto clamp8 = [](int32_t v) -> int8_t { return v > 127 ? 127 : (v < -127 ? -127 : (int8_t)v); };
+                                        if (activeCount == 1u) {
+                                            gPogoState.scrollValid = false;
+                                            gPogoState.accScrollY = 0;
+                                            if (gPogoState.touchHavePrev && gPogoState.trackId == actId[0]) {
+                                                const int32_t rdx = actX[0] - gPogoState.touchPrevX;
+                                                const int32_t rdy = actY[0] - gPogoState.touchPrevY;
+                                                if (abs32(rdx) <= 450 && abs32(rdy) <= 450) {
+                                                    const int32_t sx = gPogoState.accX + rdx * 2;
+                                                    const int32_t sy = gPogoState.accY + rdy * 2;
+                                                    const int32_t ox = sx / 3;
+                                                    const int32_t oy = sy / 3;
+                                                    gPogoState.accX = sx - ox * 3;
+                                                    gPogoState.accY = sy - oy * 3;
+                                                    dx = clamp8(ox);
+                                                    dy = clamp8(oy);
+                                                } else {
+                                                    gPogoState.accX = gPogoState.accY = 0;
+                                                }
+                                            } else {
+                                                gPogoState.accX = gPogoState.accY = 0;
+                                            }
+                                            gPogoState.trackId = actId[0];
+                                            gPogoState.touchPrevX = actX[0];
+                                            gPogoState.touchPrevY = actY[0];
+                                            gPogoState.touchHavePrev = true;
+                                        } else if (activeCount >= 2u) {
+                                            gPogoState.touchHavePrev = false;
+                                            gPogoState.accX = gPogoState.accY = 0;
+                                            const int32_t midY = (actY[0] + actY[1]) / 2;
+                                            if (gPogoState.scrollValid) {
+                                                const int32_t dsy = midY - gPogoState.scrollPrevY;
+                                                if (abs32(dsy) <= 450) {
+                                                    gPogoState.accScrollY += dsy;
+                                                    int32_t ticks = 0;
+                                                    while (gPogoState.accScrollY >= 28) { --ticks; gPogoState.accScrollY -= 28; }
+                                                    while (gPogoState.accScrollY <= -28) { ++ticks; gPogoState.accScrollY += 28; }
+                                                    if (ticks != 0) { gPogoState.tapMoved = true; wheel = clamp8(ticks); }
+                                                }
+                                            } else {
+                                                gPogoState.accScrollY = 0;
+                                            }
+                                            gPogoState.scrollPrevY = midY;
+                                            gPogoState.scrollValid = true;
+                                        } else {
+                                            gPogoState.touchHavePrev = false;
+                                            gPogoState.trackId = -1;
+                                            gPogoState.accX = gPogoState.accY = 0;
+                                            gPogoState.scrollValid = false;
+                                            gPogoState.accScrollY = 0;
+                                        }
+                                        const uint8_t finalBtn = outButtons ? outButtons : gPogoState.tapPendingBtn;
+                                        if (finalBtn != gPogoState.prevTouchButtons || dx != 0 || dy != 0 || wheel != 0) {
+                                            gPogoState.prevTouchButtons = finalBtn;
+                                            pogo_mouse_submit(finalBtn, dx, dy, wheel);
+                                        }
+                                    }
                                 }
                             }
-                            gPogoState.rxRawLen = 0u;
-                        } else if (gPogoState.rxRawLen > 128u) {
+                        } else if (gPogoState.rxRawLen < sizeof(gPogoState.rxRaw)) {
+                            gPogoState.rxRaw[gPogoState.rxRawLen++] = b;
+                        } else {
                             ++gPogoState.rxErrors;
+                            gPogoState.parseState = 0u;
                             gPogoState.rxRawLen = 0u;
                         }
                     }
                 }
-                IOSleep(5);
+                if (gPogoState.tapPendingBtn != 0u && now >= gPogoState.tapReleaseNs) {
+                    gPogoState.tapPendingBtn = 0u;
+                    gPogoState.tapReleaseNs = 0u;
+                    uint8_t outBtn = gPogoState.btnCommitted;
+                    if (outBtn == 1u && gPogoState.physClickIsRight) outBtn = 2u;
+                    if (outBtn != gPogoState.prevTouchButtons) {
+                        gPogoState.prevTouchButtons = outBtn;
+                        pogo_mouse_submit(outBtn, 0, 0, 0);
+                    }
+                }
+                if (gPogoState.rxFrames == attachRxFrames && retryCount < 6u &&
+                    now >= lastKickNs && (now - lastKickNs) >= 1500000000ull) {
+                    ++retryCount;
+                    lastKickNs = now;
+                    pogo_send_enable_seq(&gPogoState, true);
+                }
+                IOSleep(2);
             }
             thread_terminate(current_thread());
         };
