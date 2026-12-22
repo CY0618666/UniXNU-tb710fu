@@ -1,6 +1,9 @@
 name: build-touch-suite
 
 on:
+  push:
+    branches:
+      - feat/pl298-touch-suite
   workflow_dispatch:
 
 permissions:
