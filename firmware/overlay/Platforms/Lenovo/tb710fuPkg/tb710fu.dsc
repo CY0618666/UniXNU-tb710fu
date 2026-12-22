@@ -96,9 +96,9 @@
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
   # OneSend QR exporter for the ramoops console snapshot (Tb710fuRamoopsDxe).
   QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
-  # Quiet boot: route SerialPortLib and DebugLib to Null libraries (override SiliciumPkg DEBUG).
+  # Quiet boot: route SerialPortLib to Null so framebuffer receives zero DEBUG() text.
+  # Keep BaseDebugLibSerialPort because SiliciumPkg/Sec/Sec.c references its constructor in DEBUG builds.
   SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
-  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
 
 [Components]
   # DiskIoDxe, PartitionDxe, FAT, Unicode collation and SimpleFb are built by
