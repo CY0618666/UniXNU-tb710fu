@@ -448,9 +448,13 @@ def build_native_metal_v2(
     if source_view.exists():
         shutil.rmtree(source_view)
     shutil.copytree(source, source_view, ignore=shutil.ignore_patterns(".git", "target"))
+    patch_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(source_view.resolve().parent)}
     for patch in patches:
-        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
-        run(["git", "apply", "--no-index", patch], cwd=source_view)
+        run(["git", "apply", "--no-index", "--check", patch], env=patch_env, cwd=source_view)
+        run(["git", "apply", "--no-index", patch], env=patch_env, cwd=source_view)
+    mm_patched_text = (source_view / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8")
+    require("std::atomic<bool> _everPurgeable;" in mm_patched_text, "Patch 0044 did not apply")
+    require("auto level0Range =" in mm_patched_text, "Patch 0053 did not apply")
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"

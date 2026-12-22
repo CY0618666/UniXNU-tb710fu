@@ -9,8 +9,6 @@ Live sampling of 16-chunk Minecraft PE showed ~25.5% of the bottleneck render
 thread spent inside -[NMV2Buffer contents] acquiring NMV2_LOCK_RAW(_purgeLock)
 on ordinary non-purgeable shared buffers.
 
-diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 4e232c0..402bc04 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -10300,6 +10300,7 @@ static void nm_v2_register_spi_protocols(void);
