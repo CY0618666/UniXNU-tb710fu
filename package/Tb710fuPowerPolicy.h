@@ -24,6 +24,59 @@ constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
 
 constexpr bool valid(int mode) { return mode >= Balanced && mode <= Performance; }
 
+constexpr unsigned cpuQuietPm = 250, cpuTopPm = 720, cpuQuietFastTicks = 16;
+
+// GPU DCVS publishes the sample separately from the last known temperature.
+// Invalid readings must revoke the extra vote without clearing existing caps.
+struct CpuPeerThermal {
+    uint64_t sampleMach;
+
+    void update(uint64_t now, bool sampled, bool valid, bool cooling) {
+        if (sampled || !valid || cooling)
+            __atomic_store_n(&sampleMach, valid && !cooling ? now : 0ull, __ATOMIC_RELEASE);
+    }
+    bool ready(uint64_t now, uint64_t maxAge) const {
+        const uint64_t sample = __atomic_load_n(&sampleMach, __ATOMIC_ACQUIRE);
+        return sample && now >= sample && now - sample <= maxAge;
+    }
+};
+
+// A new worker can occupy only part of its first sample while another
+// performance domain is already saturated. Borrow the interaction floor for
+// that edge only. A domain below cpuTopPm cannot itself be the >=800 pm peer.
+struct CpuDomainActivity {
+    unsigned quietTicks;
+
+    unsigned update(int mode, unsigned domain, uint64_t busyPm, bool hotDomain,
+                    bool screenOn, bool cooling) {
+        const bool wasQuiet = quietTicks >= cpuQuietFastTicks;
+        if (busyPm < cpuQuietPm) {
+            if (!wasQuiet) ++quietTicks;
+            return 0;
+        }
+        quietTicks = 0;
+        if (!wasQuiet || !domain || !hotDomain || !screenOn || cooling ||
+            mode == Saver || busyPm >= cpuTopPm) return 0;
+        return policies[mode].cpuFloorKHz[domain];
+    }
+};
+
+struct GpuTiming {
+    unsigned idleFloor;
+    uint64_t touchNs, displayWaitNs, highRateNs, fenceNs;
+    uint64_t idlePollNs, downshiftNs, idleNs;
+};
+
+// Extended holds and the 366 MHz idle vote are opt-in while the panel is lit.
+constexpr GpuTiming gpuTiming(int mode, bool screenOn, bool extended, bool cooling) {
+    constexpr uint64_t ms = 1000000ull;
+    if (mode == Performance && screenOn && extended && !cooling) {
+        return {3u, 500 * ms, 250 * ms, 350 * ms, 350 * ms, 450 * ms, 250 * ms, 450 * ms};
+    }
+    return {1u, (mode == Saver ? 100 : 200) * ms, 180 * ms, (mode == Saver ? 100 : 220) * ms,
+            150 * ms, 400 * ms, 120 * ms, 180 * ms};
+}
+
 // Only the leading edge of a confirmed interaction can start a warm-up.
 // A continuous animation must not keep the performance floor indefinitely.
 struct FrameStartup {
@@ -90,5 +143,6 @@ struct SustainedLoad {
 } // namespace TbPower
 
 extern "C" int tb710fu_power_mode(void);
+extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample);
