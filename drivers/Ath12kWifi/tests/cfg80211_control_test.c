@@ -51,9 +51,17 @@ int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *device, struct wire
 }
 /* These test doubles inspect the exact cfg80211 request, without replacing
  * production authentication code. Full upstream SME/WPA runs in test-supplicant. */
+static unsigned expected_auth, expected_akm = WLAN_AKM_SUITE_PSK;
+static unsigned expected_versions = NL80211_WPA_VERSION_2;
+static const u8 test_payload[] = { 0x01, 0x00, 0x00, 0x00 };
 int cfg80211_mlme_auth(struct cfg80211_registered_device *device, struct net_device *dev, struct cfg80211_auth_request *request) {
   locked(); assert(device == rdev && dev == primary && request->bss == &bss[0].pub);
-  assert(request->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM && request->link_id == -1); auths++; return 0;
+  assert(request->auth_type == expected_auth && request->link_id == -1);
+  if (expected_auth == NL80211_AUTHTYPE_SAE)
+    assert(request->auth_data_len == sizeof(test_payload) && !memcmp(request->auth_data, test_payload, sizeof(test_payload)));
+  if (expected_auth == NL80211_AUTHTYPE_FT)
+    assert(request->ie_len == sizeof(test_payload) && !memcmp(request->ie, test_payload, sizeof(test_payload)));
+  auths++; return 0;
 }
 int cfg80211_mlme_assoc(struct cfg80211_registered_device *device, struct net_device *dev,
   struct cfg80211_assoc_request *request, struct netlink_ext_ack *extack) {
@@ -61,6 +69,9 @@ int cfg80211_mlme_assoc(struct cfg80211_registered_device *device, struct net_de
   assert(request->crypto.control_port && request->crypto.control_port_over_nl80211 && request->crypto.control_port_no_preauth);
   assert(request->crypto.control_port_ethertype == cpu_to_be16(ETH_P_PAE) && request->crypto.n_ciphers_pairwise == 1);
   assert(request->crypto.ciphers_pairwise[0] == WLAN_CIPHER_SUITE_CCMP && request->link_id == -1);
+  assert(request->crypto.n_akm_suites == 1 && request->crypto.akm_suites[0] == expected_akm);
+  assert(request->crypto.wpa_versions == expected_versions);
+  if (expected_akm != WLAN_AKM_SUITE_PSK) assert(request->use_mfp);
   assocs++; wdev.connected = true; memcpy(wdev.u.client.connected_addr, ap, ETH_ALEN); return 0;
 }
 int cfg80211_mlme_deauth(struct cfg80211_registered_device *device, struct net_device *dev,
@@ -197,6 +208,26 @@ int main(void) {
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 0);
   assert(exchange() == NW_CONTROL_OK && !netif_running(dev));
   assert(!nw_cfg80211_set_power(1) && opens == 3 && netif_running(dev));
+  const u32 suites[] = { WLAN_AKM_SUITE_SAE, WLAN_AKM_SUITE_OWE, WLAN_AKM_SUITE_FT_PSK, WLAN_AKM_SUITE_FT_OVER_SAE };
+  const u32 types[] = { NL80211_AUTHTYPE_SAE, NL80211_AUTHTYPE_OPEN_SYSTEM, NL80211_AUTHTYPE_FT, NL80211_AUTHTYPE_FT };
+  for (unsigned i = 0; i < ARRAY_SIZE(suites); i++) {
+    expected_auth = types[i]; expected_akm = suites[i];
+    expected_versions = NL80211_WPA_VERSION_2;
+    if (i == 0 || i == 3) expected_versions |= NL80211_WPA_VERSION_3;
+    begin(NW_CONTROL_AUTHENTICATE); bss_attributes();
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, expected_auth);
+    if (expected_auth) nw_control_put(&request, expected_auth == NL80211_AUTHTYPE_FT ?
+        NW_CONTROL_ATTR_IE : NW_CONTROL_ATTR_AUTH_DATA, test_payload, sizeof(test_payload));
+    assert(exchange() == NW_CONTROL_OK && auths == 2 + i && !bss_refs);
+    begin(NW_CONTROL_ASSOCIATE); bss_attributes();
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, WLAN_CIPHER_SUITE_CCMP);
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_GROUP_CIPHER, WLAN_CIPHER_SUITE_CCMP);
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_AKM, expected_akm);
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_MFP, 1);
+    nw_control_put_u32(&request, NW_CONTROL_ATTR_WPA_VERSIONS, expected_versions);
+    assert(exchange() == NW_CONTROL_OK && assocs == 2 + i && !bss_refs);
+  }
+  puts("PASS SAE OWE FT-PSK FT-SAE cfg80211 mapping");
   nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump(); assert(!owner && stops == 3 && unregistrations == 1);
   nl80211_exit(); unregister_netdevice(dev); free_netdev(dev); lx_pump();
   for (unsigned i = 0; i < 2; i++) free((void *)bss[i].pub.ies);
