@@ -1,0 +1,241 @@
+name: Build TB710FU Menu + 12GB Quiet UEFI
+
+on:
+  push:
+    branches: [feat/pl298-menu-12gb-uefi]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-menu-12gb-uefi
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout fork (patches & board.toml)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Checkout UniXNU framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - name: Checkout uefi-sheng (Mu-Silicium base)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          path: .work/uefi-sheng
+          persist-credentials: false
+
+      - name: Checkout limingerf/unixnu-tb710uefi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: limingerf/unixnu-tb710uefi
+          ref: b6523b4dc6c3c294fc5644755b20686eb84fb4b5
+          path: .work/unixnu-tb710uefi
+          persist-credentials: false
+
+      - name: Install Linux LLVM/EDK2 build toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm build-essential uuid-dev nasm acpica-tools device-tree-compiler mtools python3
+          for tool in clang lld-link llvm-lib llvm-ar llvm-objcopy llvm-rc nasm iasl dtc; do
+            which "$tool"
+          done
+          clang --version
+
+      - name: Patch UniXNU, DarwinBoot (12GB window), and MemoryMapLib (12GB)
+        run: |
+          set -euo pipefail
+          git -C .work/UniXNU apply --verbose \
+            "$PWD/firmware/patches/0003-unixnu-menu-tools.patch" \
+            "$PWD/firmware/patches/0005-unixnu-skip-second-menu.patch"
+
+          git -C .work/UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
+          git -C .work/UniXNU/drivers/DarwinBoot apply --verbose \
+            "$PWD/firmware/patches/0002-darwinboot-lzma-kernel.patch" \
+            "$PWD/firmware/patches/0004-darwinboot-handoff-stages.patch" \
+            "$PWD/firmware/patches/0006-darwinboot-16gb-window.patch"
+
+          grep -q '0x400000000ULL' .work/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h
+          echo "Verified DarwinWindowSizeValid allows up to 16 GiB (0x400000000ULL)."
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('.work/unixnu-tb710uefi/Platform/Lenovo/tb710fuPkg/Library/MemoryMapLib/MemoryMapLib.c')
+          src = p.read_text(encoding='utf-8')
+          repls = [
+              ('{"RAM_Mid0",            0x880000000, 0x2FB00000,', '{"RAM_Mid0",            0x880000000, 0x2F900000,'),
+              ('{"RAM_Mid1",            0x8B0000000, 0x09F00000,', '{"RAM_Mid1",            0x8B0000000, 0x07F00000,'),
+              ('{"RAM_High",            0x8C0000000, 0x140000000,', '{"RAM_High",            0x8C0000000, 0x23FE00000,'),
+          ]
+          for old, new in repls:
+              cnt = src.count(old)
+              assert cnt == 1, f'Expected exactly 1 match for {old!r}, got {cnt}'
+              src = src.replace(old, new, 1)
+          p.write_text(src, encoding='utf-8')
+          print('Patched MemoryMapLib.c to 12 GiB successfully.')
+          PY
+
+          rm -rf .work/uefi-sheng/Platforms/Lenovo/tb710fuPkg
+          mkdir -p .work/uefi-sheng/Platforms/Lenovo .work/uefi-sheng/Resources/Configs .work/uefi-sheng/Binaries/tb710fu
+          cp -a .work/unixnu-tb710uefi/Platform/Lenovo/tb710fuPkg .work/uefi-sheng/Platforms/Lenovo/tb710fuPkg
+          cp -f firmware/overlay/Resources/Configs/tb710fu.toml .work/uefi-sheng/Resources/Configs/tb710fu.toml
+
+      - name: Build unified Menu + 12GB Quiet UEFI firmware
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .work/UniXNU/unixnu defconfig tb710fu_macos_defconfig -D "$PWD" --os macos-27.3-26C5035r
+          python3 .work/UniXNU/unixnu build firmware --uefi "$PWD/.work/uefi-sheng" --target DEBUG --skip-preflight -j "$(nproc)" -D "$PWD" --os macos-27.3-26C5035r
+
+      - name: Verify FD contents, modules, quiet console, and 12GB memory table
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, lzma, os, re, shutil, struct, uuid
+          from pathlib import Path
+
+          fd_path = Path('.work/uefi-sheng/Build/tb710fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd')
+          assert fd_path.is_file(), f'Missing FD: {fd_path}'
+          data = fd_path.read_bytes()
+          assert len(data) == 0x300000, f'Unexpected FD size: {len(data)}'
+          assert data[40:44] == b'_FVH', f'Bad FV signature: {data[40:44]!r}'
+
+          LZMA_GUID = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
+          inner_fvs = []
+          for m in re.finditer(re.escape(LZMA_GUID), data):
+              p = m.start()
+              if p < 4 or data[p - 1] != 2:
+                  continue
+              size = int.from_bytes(data[p - 4:p - 1], 'little')
+              offset = int.from_bytes(data[p + 16:p + 18], 'little')
+              assert 24 <= offset < size and p - 4 + size <= len(data), 'Invalid LZMA section extent'
+              dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=256 << 20)
+              buf = dec.decompress(data[p - 4 + offset:p - 4 + size], max_length=128 << 20)
+              assert dec.eof, 'Incomplete LZMA decompression'
+              inner_fvs.append(buf)
+          assert inner_fvs, 'No inner LZMA FV found!'
+          inner = b''.join(inner_fvs)
+
+          pdbs = sorted(set(x.decode('ascii', 'replace') for x in re.findall(rb'[A-Za-z0-9_]+\.pdb', inner)))
+          print(f'Inner FV bytes={len(inner)}, PDB count={len(pdbs)}')
+          print('PDBs:', pdbs)
+
+          required_pdbs = [
+              'Tb710fuMenu.pdb',
+              'Tb710fuDisplayDxe.pdb',
+              'Tb710fuTouchDxe.pdb',
+              'Tb710fuKeyInputDxe.pdb',
+              'Tb710fuUfsDxe.pdb',
+              'Tb710fuSlotDxe.pdb',
+              'Tb710fuCdcDxe.pdb',
+              'Tb710fuBatteryDxe.pdb',
+              'Tb710fuPanelPowerDxe.pdb',
+              'Tb710fuRamoopsDxe.pdb',
+              'DarwinBoot.pdb',
+              'UniXNU.pdb',
+              'UniXNUDxe.pdb',
+              'UniXNURamDiskDxe.pdb',
+          ]
+          missing = [x for x in required_pdbs if x not in pdbs]
+          assert not missing, f'Missing required PDBs: {missing}'
+          assert 'GraphicsConsoleDxe.pdb' not in pdbs, 'GraphicsConsoleDxe.pdb must NOT be present!'
+          assert b'skipping second menu' in inner, 'Missing 0005 skipping second menu marker!'
+
+          # Verify packed 72-byte EFI_MEMORY_REGION_DESCRIPTOR entries in both raw FD and inner FV
+          expected = [
+              (b'RAM_Mid0', 0x880000000, 0x2F900000),
+              (b'RAM_Mid1', 0x8B0000000, 0x07F00000),
+              (b'RAM_High', 0x8C0000000, 0x23FE00000),
+          ]
+          bad_old = [
+              (b'RAM_Mid0', 0x880000000, 0x2FB00000),
+              (b'RAM_Mid1', 0x8B0000000, 0x09F00000),
+              (b'RAM_High', 0x8C0000000, 0x140000000),
+          ]
+          def count_desc(blob, name, base, length):
+              pat = struct.pack('<32sQQ', name.ljust(32, b'\0'), base, length)
+              return blob.count(pat)
+
+          counts = {'raw': {}, 'inner': {}}
+          for name, base, length in expected:
+              rc = count_desc(data, name, base, length)
+              ic = count_desc(inner, name, base, length)
+              counts['raw'][name.decode()] = rc
+              counts['inner'][name.decode()] = ic
+              assert rc >= 1, f'Missing {name.decode()} {hex(base)}/{hex(length)} in raw FD!'
+              print(f'Verified {name.decode()}: base={hex(base)} len={hex(length)} raw={rc} inner={ic}')
+          for name, base, length in bad_old:
+              assert count_desc(data, name, base, length) == 0, f'Stale 8GB {name.decode()} found in raw FD!'
+              assert count_desc(inner, name, base, length) == 0, f'Stale 8GB {name.decode()} found in inner FV!'
+
+          out = Path('.work/out-menu-12gb')
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(fd_path, out / 'SILICIUM_UEFI.fd')
+
+          fv_dir = fd_path.parent
+          for extra in ['FVMAIN_COMPACT.Fv.map', 'FVMAIN.Fv.map', 'FVMAIN.Fv.txt']:
+              ep = fv_dir / extra
+              if ep.is_file():
+                  shutil.copy2(ep, out / extra)
+          fw_log = Path('.work/UniXNU/out/tb710fu/macos-27.3-26C5035r/tb710fu_macos/logs/firmware.log')
+          if fw_log.is_file():
+              shutil.copy2(fw_log, out / 'firmware.log')
+
+          fd_sha = hashlib.sha256(data).hexdigest()
+          receipt = {
+              'variant': 'menu-12gb-quiet',
+              'unixnu_tb710uefi_commit': 'b6523b4dc6c3c294fc5644755b20686eb84fb4b5',
+              'uefi_sheng_commit': '66421cb7bb5694843aec8de1ca3d1de4c20cca38',
+              'unixnu_commit': '0c1bac3d51a3009dca1708b15a5198f4b43d057a',
+              'device_branch_commit': os.environ.get('GITHUB_SHA', ''),
+              'run_id': os.environ.get('GITHUB_RUN_ID', ''),
+              'fd_bytes': len(data),
+              'fd_sha256': fd_sha,
+              'inner_fv_bytes': len(inner),
+              'pdb_count': len(pdbs),
+              'pdbs': pdbs,
+              'graphics_console_absent': True,
+              'skip_second_menu_present': True,
+              'memory_table_counts': counts,
+              'ram_mid0': {'base': '0x880000000', 'len': '0x2F900000'},
+              'ram_mid1': {'base': '0x8B0000000', 'len': '0x07F00000'},
+              'ram_high': {'base': '0x8C0000000', 'len': '0x23FE00000'},
+          }
+          (out / 'menu-12gb-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+          sums = []
+          for f in sorted(out.iterdir()):
+              if f.is_file():
+                  sums.append(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}')
+          (out / 'SHA256SUMS.txt').write_text('\n'.join(sums) + '\n', encoding='utf-8')
+          print(f'SUCCESS: SILICIUM_UEFI.fd sha256={fd_sha}')
+          PY
+
+      - name: Upload Menu + 12GB Quiet UEFI artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-uefi-menu-12gb-${{ github.run_id }}
+          path: .work/out-menu-12gb/
+          if-no-files-found: warn
+          retention-days: 7
