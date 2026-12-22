@@ -9,11 +9,16 @@ OUT_DIR="${1:-$REPO_ROOT/out/OPDTouchControl}"
 APP="$OUT_DIR/OPDTouchControl.app"
 APPEX="$APP/Contents/PlugIns/OPDTouchControlWidget.appex"
 unset SDKROOT
-if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+  if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+    export DEVELOPER_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+  elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  fi
 fi
+DEV_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-TOOLCHAIN="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain"
+TOOLCHAIN="$DEV_DIR/Toolchains/XcodeDefault.xctoolchain"
 PLATFORM_PLUGINS="$(cd "$(dirname "$SDK")/../usr/lib/swift/host/plugins" 2>/dev/null && pwd || true)"
 PLUGIN_ARGS=()
 if [ -n "$PLATFORM_PLUGINS" ] && [ -d "$PLATFORM_PLUGINS" ] && [ -x "$TOOLCHAIN/usr/bin/swift-plugin-server" ]; then

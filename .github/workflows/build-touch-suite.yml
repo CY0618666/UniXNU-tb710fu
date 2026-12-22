@@ -1,0 +1,82 @@
+name: build-touch-suite
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OPD_CODESIGN_ID: "-"
+
+jobs:
+  build:
+    name: Build OPDTouchControl + OPDUnlock (macOS 26/27 arm64)
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 developer directory
+        run: |
+          set -euo pipefail
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            DEV_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            DEV_DIR="$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -n 1)/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV_DIR"
+          echo "Using DEVELOPER_DIR=$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Build OPDTouchControl.app and Control Center widget
+        run: |
+          set -euo pipefail
+          mkdir -p out/OPDTouchControl
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh out/OPDTouchControl
+          codesign --verify --deep --strict out/OPDTouchControl/OPDTouchControl.app
+          test -s out/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents/extract.actionsdata
+
+      - name: Build OPDUnlock suite (without deploy)
+        run: |
+          set -euo pipefail
+          mkdir -p out/OPDUnlock
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh out/OPDUnlock
+          codesign --verify --deep --strict out/OPDUnlock/OPDUnlockPlugin.bundle
+          codesign --verify --strict out/OPDUnlock/opd-unlockd
+          codesign --verify --strict out/OPDUnlock/opd-unlock-ctl
+
+      - name: Package tarball and checksums
+        run: |
+          set -euo pipefail
+          PKG=out/tb710fu-touch-suite-pkg
+          rm -rf "$PKG"
+          mkdir -p "$PKG/OPDTouchControl" "$PKG/OPDUnlock"
+          ditto out/OPDTouchControl/OPDTouchControl.app "$PKG/OPDTouchControl/OPDTouchControl.app"
+          cp -p tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$PKG/OPDTouchControl/install.sh"
+          cp -p tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$PKG/OPDTouchControl/org.unixnu.opd-touch-ui.plist"
+          chmod 755 "$PKG/OPDTouchControl/install.sh"
+
+          ditto out/OPDUnlock/OPDUnlockPlugin.bundle "$PKG/OPDUnlock/OPDUnlockPlugin.bundle"
+          cp -p out/OPDUnlock/opd-unlockd "$PKG/OPDUnlock/opd-unlockd"
+          cp -p out/OPDUnlock/opd-unlock-ctl "$PKG/OPDUnlock/opd-unlock-ctl"
+          cp -p tools/tb710fu-touch-suite/OPDUnlock/org.unixnu.opd-unlockd.plist "$PKG/OPDUnlock/org.unixnu.opd-unlockd.plist"
+          cp -p tools/tb710fu-touch-suite/OPDUnlock/restore_authdb.sh "$PKG/OPDUnlock/restore_authdb.sh"
+          chmod 755 "$PKG/OPDUnlock/opd-unlockd" "$PKG/OPDUnlock/opd-unlock-ctl" "$PKG/OPDUnlock/restore_authdb.sh"
+
+          COPYFILE_DISABLE=1 tar -czf out/tb710fu-touch-suite-pl298.tar.gz -C "$PKG" OPDTouchControl OPDUnlock
+          (cd out && shasum -a 256 tb710fu-touch-suite-pl298.tar.gz > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+          ls -lh out/tb710fu-touch-suite-pl298.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-touch-suite-pl298-${{ github.run_id }}
+          path: |
+            out/tb710fu-touch-suite-pl298.tar.gz
+            out/SHA256SUMS.txt
+          if-no-files-found: error
