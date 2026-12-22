@@ -50,7 +50,7 @@ def map_source(path, ram_gib):
     regions = {k: (int(a, 16), int(n, 16), *attrs) for k, a, n, *attrs in rows}
     mid0, mid1 = MID_LENGTHS[ram_gib]
     for key, start, length in (('RAM_Mid0', 0x880000000, mid0), ('RAM_Mid1', 0x8B0000000, mid1),
-                               ('RAM_High', 0x8C0000000, 0x140000000)):
+                               ('RAM_High', 0x8C0000000, 0x23FE00000)):
         if regions.get(key) != (start, length, 'AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Conv', 'WRITE_BACK_XN'):
             raise ValueError(f'{key} differs from the {ram_gib} GiB profile')
     return text

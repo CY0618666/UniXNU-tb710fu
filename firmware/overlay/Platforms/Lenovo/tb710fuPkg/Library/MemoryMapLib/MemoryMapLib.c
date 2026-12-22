@@ -52,8 +52,8 @@ gMemoryDescriptor[] = {
 #else
 #error "Select TB710FU_RAM_GIB=8 or 12 in the board DSC"
 #endif
-  // First 12 GiB revision deliberately keeps the qualified 5 GiB high descriptor.
-  {"RAM_High",            0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // Expanded 12 GiB RAM_High descriptor (9,214 MiB, clears debug_kinfo_region@0xAFFFFF000).
+  {"RAM_High",            0x8C0000000, 0x23FE00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM_Base",           0x14680000, 0x0002A000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},

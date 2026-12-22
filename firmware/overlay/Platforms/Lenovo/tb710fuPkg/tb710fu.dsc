@@ -82,6 +82,10 @@
   # Filename prefix for the OneSend QR log transfer (<model>-<date>-<time>.log).
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"TB710FU"
 
+  # Quiet boot: silence DEBUG() framebuffer spam while keeping DEBUG_CLANGPDB target path.
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x00
+
 [BuildOptions]
   *_CLANGPDB_AARCH64_CC_FLAGS = -DTB710FU_RAM_GIB=$(TB710FU_RAM_GIB)
 
@@ -92,6 +96,9 @@
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
   # OneSend QR exporter for the ramoops console snapshot (Tb710fuRamoopsDxe).
   QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
+  # Quiet boot: route SerialPortLib and DebugLib to Null libraries (override SiliciumPkg DEBUG).
+  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
 
 [Components]
   # DiskIoDxe, PartitionDxe, FAT, Unicode collation and SimpleFb are built by

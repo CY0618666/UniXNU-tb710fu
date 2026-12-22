@@ -57,14 +57,14 @@ jobs:
       - name: Build LZMA-capable firmware and verify nested modules
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_firmware.py build --lzma
+        run: python3 tools/ci_firmware.py build --lzma --ram-gib 12
       - name: Collect firmware evidence
         if: always()
-        run: python3 tools/ci_firmware.py collect
+        run: python3 tools/ci_firmware.py collect --ram-gib 12
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: tb710fu-uefi-lzma-${{ github.run_id }}
-          path: .work/firmware-artifacts/
+          path: .work/firmware-artifacts/12gb/
           if-no-files-found: error
           retention-days: 3
