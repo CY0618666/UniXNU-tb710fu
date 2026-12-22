@@ -18,7 +18,8 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            # twice in num_started_vdevs and the counter no longer matches the firmware, so a later
            # stop underflows it and a reconnect cannot start the vdev again.
            ("ath12k-station-vdev-start-once.patch", ["core.h", "mac.c"]),
-           ("ath12k-5ghz-reg-range.patch", ["reg.c"])]
+           ("ath12k-5ghz-reg-range.patch", ["reg.c"]),
+           ("ath12k-scan-counters.patch", ["wmi.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}
